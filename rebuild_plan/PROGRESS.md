@@ -84,6 +84,16 @@ checklist at the bottom of the phase file is the exact list of what closes this 
 Record any deviation from the plan files here (what changed, why), so later sessions
 don't re-litigate. Keep it to one line per decision.
 
+- 2026-08-05 (phase 04/05 spec): Added a **constraint relaxation ladder** to `retrieve.py`
+  (`04-pipeline-backend.md`, new section + task 2b) and matching evals (`05-evals.md` 3b).
+  Reason: flailing out of an over-constrained query is the one capability the v1 agent loop
+  provided for free, and the pipeline replaces it with nothing. Real city queries
+  over-constrain constantly, so without it the pipeline returns short or empty itineraries
+  and looks broken. Ladder order radius -> specificity -> price(+1 max) -> drop slot; opening
+  hours, business status, and dietary constraints are NEVER relaxed; every relaxation must
+  surface in the response caveats. Gated by `relaxation_reported = 1.0` (no silent
+  relaxation) and `relaxation_restraint >= 0.9` (the ladder must not mask weak retrieval).
+
 - 2026-07-15: Plan authored from the v1 codebase review (3 explorer reports). DB target: Neon.
 - 2026-08-05: Infra retargeted from Neon + Render + Vercel to a single Oracle Cloud Always
   Free A1 instance (Postgres 18 + pgvector + API + Caddy). Drivers: source is PG18 and

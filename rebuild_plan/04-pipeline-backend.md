@@ -54,6 +54,16 @@ class Violation(BaseModel):
     check: str                      # e.g. "hallucinated_place_id", "closed_at_arrival"
     slot: int | None
     detail: str
+
+class Relaxation(BaseModel):
+    slot: int
+    step: str                       # "radius" | "specificity" | "price" | "slot_dropped"
+    detail: str                     # user-facing: "widened beyond the Mission to ~1.2km"
+
+class RetrievalResult(BaseModel):
+    candidates: dict[int, list[Candidate]]
+    relaxations: list[Relaxation]   # empty on a clean retrieval
+    unfilled_slots: list[int]       # slots with no viable candidate even fully relaxed
 ```
 
 ## Pipeline functions (exact signatures; one module each)
@@ -67,7 +77,7 @@ async def parse_request(message: str, prior: Itinerary | None, now: datetime) ->
 # (add field: SlotSpec.keep_place_id: str | None — set for untouched slots).
 
 # app/pipeline/retrieve.py — NO LLM; parallel per slot
-async def retrieve_candidates(spec: PlanSpec) -> dict[int, list[Candidate]]: ...
+async def retrieve_candidates(spec: PlanSpec) -> RetrievalResult: ...
 # Rules (this replaces the agent's tool-choice reasoning):
 #   slot 0: vector search (embed query_text) + neighborhood/category/price filters
 #   slot n>0: nearby-search anchored on slot n-1's top candidate area + category filter,
@@ -76,6 +86,7 @@ async def retrieve_candidates(spec: PlanSpec) -> dict[int, list[Candidate]]: ...
 #   into ONE OpenAI embeddings call (input=[...]).
 #   Viability pre-filter IN SQL/code before the LLM ever sees candidates:
 #   open at ETA, within price_max, business_status=OPERATIONAL. Return top 8/slot.
+#   If a slot yields < MIN_CANDIDATES (3), run the relaxation ladder below.
 
 # app/pipeline/compose.py — LLM call #2 (structured output, streamed)
 async def compose_itinerary(spec, candidates, *, stream_cb) -> Itinerary: ...
@@ -101,6 +112,39 @@ async def retime(it: Itinerary) -> Itinerary: ...
 # One Google Directions call chaining real walking legs → corrected arrival_times
 # (port v1 route_legs). Failure = keep haversine estimates, non-fatal.
 ```
+
+## Constraint relaxation ladder (added 2026-08-05 — the one thing the agent loop did for free)
+
+A tool-loop agent could flail its way out of an over-constrained query: loosen something,
+search again, repeat. A pipeline gets no such behavior for free, and real city queries
+over-constrain constantly ("vegan omakase in Bayview under $30"). Without this, the pipeline
+returns an empty or 2-stop itinerary and looks broken. **This is required, not optional.**
+
+Applied **per slot**, inside `retrieve_candidates`, only when a slot has
+`< MIN_CANDIDATES (3)` viable results. Steps run in this fixed order, stopping as soon as the
+slot clears the threshold:
+
+| # | Step | What changes | Why this order |
+|---|---|---|---|
+| 1 | `radius` | widen the geographic ring: neighborhood → ~1km → ~2.5km → city-wide | cheapest to the user's intent; people accept walking further |
+| 2 | `specificity` | soften `query_text` toward its parent concept ("omakase sushi dinner" → "sushi dinner" → "dinner"); re-embed | vector search degrades gracefully; still the right *kind* of place |
+| 3 | `price` | `price_max + 1`, **one level only, never more** | changes what the user can actually afford — loud caveat required |
+| 4 | `slot_dropped` | give up on the slot; return a shorter itinerary | honest short answer beats a fabricated stop |
+
+**Never relaxed, at any step:** `open_at_target`, `business_status = OPERATIONAL`, and any
+explicit dietary constraint (vegan, halal, gluten-free). Relaxing those doesn't return an
+approximate answer, it returns a useless or actively wrong one. A closed restaurant is not a
+weaker match, it's a bad recommendation. Dietary constraints are a safety issue, not a preference.
+
+**Every relaxation is recorded and surfaced.** Each step appends a `Relaxation` with
+user-facing `detail` text; these ride the `done` event's `caveats` and the composer is told
+about them so the narrative can say "I looked a bit beyond the Mission" rather than silently
+returning the wrong neighborhood. Silent relaxation is the failure mode to design against —
+it is exactly what makes a retrieval system feel like it's lying.
+
+If slot 0 is still unfilled after step 4, the request fails honestly: no itinerary, an
+`error`-adjacent `done` with a plain explanation of what couldn't be satisfied. Never emit a
+fabricated or empty-shell itinerary.
 
 ## HTTP contract (`app/main.py`)
 
@@ -139,6 +183,14 @@ providers pluggable later. **No per-provider adapter framework. YAGNI.**
 - [ ] **2.** `retrieve.py` (pure-SQL parts first, embed batching second) — test against the Oracle DB
   with recorded fixtures for the embedding call. This de-risks the phase: retrieval quality
   is the product.
+- [ ] **2b.** Relaxation ladder in `retrieve.py`, returning `RetrievalResult`. TDD it with
+  deliberately unsatisfiable specs against the real corpus. Tests must cover, at minimum:
+  a clean retrieval emits **zero** relaxations; each ladder step fires in isolation and in
+  order; `price` never relaxes more than one level; `open_at_target`, `business_status`, and
+  dietary constraints are **never** relaxed at any step; an unsatisfiable slot 0 produces an
+  honest failure rather than an empty itinerary; every applied relaxation reaches the `done`
+  event's `caveats`. Assert on the emitted `Relaxation` list, not just the candidate counts —
+  a relaxation that works but isn't reported is the bug this whole section exists to prevent.
 - [ ] **3.** `parse.py` with schema-forced output; tests use a stubbed client (respx or a
   fake) + 5 recorded real transcripts committed as fixtures.
 - [ ] **4.** `validate.py` port + table-driven tests (steal v1's check test cases).
@@ -149,8 +201,11 @@ providers pluggable later. **No per-provider adapter framework. YAGNI.**
 - [ ] **7.** `retime.py` port + recorded-response test.
 - [ ] **8.** `main.py` SSE orchestration + `/chat/sync`; e2e test with all LLM calls faked
   asserting the full event sequence.
-- [ ] **9.** Live smoke (real keys, 3 queries incl. one refinement turn): record latency +
-  LLM-call count. Target: **≤3 LLM calls, p50 < 6s end-to-end, first SSE event < 1s.**
+- [ ] **9.** Live smoke (real keys, **4** queries: one ordinary, one refinement turn, one
+  deliberately over-constrained that must trigger the ladder, one impossible that must fail
+  honestly): record latency + LLM-call count. Target: **≤3 LLM calls, p50 < 6s end-to-end,
+  first SSE event < 1s.** The over-constrained query must return a usable itinerary *with*
+  caveats naming what was relaxed; the impossible one must return no itinerary and say why.
 - [ ] **10.** `user_query_log` insert as a background task (port v1 behavior). PR.
 
 ## Verification
@@ -164,7 +219,9 @@ grep -rE "langchain|langgraph|mlflow" app/        # no matches
 ```
 
 **Exit criteria:** tests green; live smoke hits the latency/call-count targets; refinement
-turn changes only the targeted slot. PR with smoke output pasted.
+turn changes only the targeted slot; the over-constrained query returns an itinerary whose
+caveats name every relaxation applied, and the impossible query returns no itinerary with a
+plain explanation. PR with smoke output pasted.
 
 ## Starter prompt
 
