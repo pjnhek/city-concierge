@@ -8,7 +8,7 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 | 00 Oracle signup + A1 capacity | ⏸ blocked: **Out of host capacity** | compartment/VCN/subnet/security-list/quotas all done; only the A1 launch is blocked. Retry with `scripts/oci_launch_retry.sh` | 2026-08-05 |
 | 01 Data rescue | ✅ done | dump verified, 2 locations. Source DB **1163 MB** (size the Oracle volume from this) | 2026-08-05 |
 | 02 Oracle box + DB + backups | ⏸ blocked: waiting on 00 (A1 capacity) | | |
-| 03 Repo scaffold | ▶ split-run: tasks 1, 2, 4, 6 done; **3 and 5 written but UNVERIFIED** | no DB exists, so the alembic stamp and the `/health` smoke test have never run. See "Phase 03 deferred items" below | 2026-08-05 |
+| 03 Repo scaffold | ▶ split-run merged (**PR #1**, `0ab32d5`): tasks 1, 2, 4, 6 done; **3 and 5 written but UNVERIFIED** | no DB exists, so the alembic stamp and the `/health` smoke test have never run. Closes out in 03b. See "Phase 03 deferred items" below | 2026-08-05 |
 | 04 Pipeline backend | ☐ not started | | |
 | 05 Evals | ☐ not started | | |
 | 06 Frontend | ☐ not started | | |
