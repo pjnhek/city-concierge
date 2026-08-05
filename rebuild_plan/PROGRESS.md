@@ -35,3 +35,9 @@ don't re-litigate. Keep it to one line per decision.
 - 2026-08-05: Project is being finished as a portfolio/interview artifact, not coursework.
   That makes phases 05 (evals, the measurable-quality story) and the latency numbers in 07
   worth doing properly rather than skipping.
+- 2026-08-05: v2 repo created up front (github.com/pjnhek/city-concierge, public) holding
+  only `rebuild_plan/`, instead of being created in phase 03. Reason: one copy of the plan
+  in its final home from day one, and v1 never has to be modified at all. `rebuild_plan/`
+  was removed from the v1 working tree; it was never committed there.
+- 2026-08-05: `START-HERE.md` added as the human-facing runbook. The phase files are written
+  for agent sessions; nothing was written for the operator.

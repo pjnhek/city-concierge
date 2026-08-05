@@ -27,9 +27,12 @@ the Claude Code prompt. The output lands in the conversation and the session pic
 
 ---
 
-## Step 0 — Create the v2 repo (10 minutes, do first)
+## Step 0 — Create the v2 repo — ✅ DONE 2026-08-05
 
 Everything from here lives in the new repo. The v1 repo is never modified again.
+
+Already executed; recorded here for reproducibility. Repo:
+https://github.com/pjnhek/city-concierge — **skip to step 0b.**
 
 ```bash
 cd '/Users/pnhek/usf msds/msds-603-mlops'
@@ -52,8 +55,8 @@ rm -rf '../mlops_city_concierge/rebuild_plan'
 git -C '../mlops_city_concierge' status --short   # expect: clean
 ```
 
-- [ ] v2 repo exists locally and on GitHub, containing only `rebuild_plan/`
-- [ ] v1 working tree is clean and will not be touched again
+- [x] v2 repo exists locally and on GitHub, containing only `rebuild_plan/`
+- [x] v1 working tree is clean and will not be touched again
 
 ## Step 0b — Oracle signup (30 minutes, then possibly days of retrying)
 
