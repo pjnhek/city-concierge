@@ -39,7 +39,10 @@ INTERVAL=${INTERVAL:-120}
 
 ALLOW_FALLBACK=false
 [ "${1:-}" = "--allow-fallback" ] && ALLOW_FALLBACK=true
-FALLBACK_AFTER=$((2 * 3600 / INTERVAL))   # ~2 hours of attempts
+# Wall-clock, not attempt count: each cycle is INTERVAL plus a ~60s API call, so
+# counting attempts made the fallback fire at ~3.6h when it advertised ~2h.
+FALLBACK_AFTER_SEC=${FALLBACK_AFTER_SEC:-$((2 * 3600))}
+STARTED_AT=$(date +%s)
 
 log() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1"; }
 
@@ -83,7 +86,11 @@ while true; do
     fi
   fi
 
-  if $ALLOW_FALLBACK && [ "$attempt" -gt "$FALLBACK_AFTER" ]; then
+  # Past the fallback window, alternate: keep asking for the preferred shape on odd
+  # attempts, try the smaller one on even. A smaller shape finds capacity more often,
+  # and holding ANY box unblocks the next phase — an A1 Flex can be resized up later.
+  elapsed=$(( $(date +%s) - STARTED_AT ))
+  if $ALLOW_FALLBACK && [ "$elapsed" -gt "$FALLBACK_AFTER_SEC" ] && [ $((attempt % 2)) -eq 0 ]; then
     OCPUS=1; MEM=6
   else
     OCPUS=2; MEM=12
