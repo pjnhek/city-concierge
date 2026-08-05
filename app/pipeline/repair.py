@@ -36,6 +36,7 @@ from app.pipeline.models import (
     Violation,
     default_duration_for,
 )
+from app.pipeline.validate import category_matches
 
 _log = logging.getLogger(__name__)
 
@@ -103,6 +104,39 @@ def _pinned_slots(spec: PlanSpec) -> set[int]:
     return {slot.index for slot in spec.slots if slot.keep_place_id is not None}
 
 
+def requested_category(spec: PlanSpec | None, slot: int) -> str | None:
+    if spec is None:
+        return None
+    return next((s.category for s in spec.slots if s.index == slot), None)
+
+
+def _pick_substitute(
+    options: list[Candidate], used: set[str], category: str | None
+) -> Candidate | None:
+    """The next unused candidate, preferring one that will not immediately fail.
+
+    Retrieval's category filter matches a place whose `types[]` array contains
+    a family member, while `validate.category_matches` reads `primary_type`
+    alone. The two disagree by design -- the array is deliberately broad, so
+    "drinks" surfaces a restaurant with a real bar in it -- but the practical
+    effect is that a bar slot's candidate list can contain a "Californian
+    Restaurant". Substituting one of those in trades a rationale violation for
+    a category violation and burns the bounded retry to discover it.
+
+    So matching candidates are tried first. If none match, an unused candidate
+    is still better than leaving the stop broken: the mismatch is then
+    reported honestly rather than silently chosen in preference to a fix.
+    """
+    unused = [c for c in options if c.place_id not in used]
+    if category is not None:
+        preferred = next(
+            (c for c in unused if category_matches(category, c.primary_type)), None
+        )
+        if preferred is not None:
+            return preferred
+    return unused[0] if unused else None
+
+
 def repair(
     itinerary: Itinerary,
     violations: list[Violation],
@@ -151,10 +185,7 @@ def repair(
             continue
 
         original = stops_by_slot.get(slot)
-        substitute = next(
-            (c for c in candidates.get(slot, []) if c.place_id not in used),
-            None,
-        )
+        substitute = _pick_substitute(candidates.get(slot, []), used, requested_category(spec, slot))
         if substitute is None:
             unresolved.append(violation)
             continue

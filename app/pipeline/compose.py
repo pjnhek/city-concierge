@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 
 from app.llm import get_llm
 from app.pipeline.models import (
@@ -43,7 +43,11 @@ from app.prompts import COMPOSE_SYSTEM_PROMPT, render_compose_user_prompt
 
 _log = logging.getLogger(__name__)
 
-StreamCallback = Callable[[str], None]
+# Async on purpose. A sync callback would force the caller to fire-and-forget
+# a task per delta, and two tasks emitting onto the same SSE stream can land
+# out of order -- which shows up as scrambled prose in the browser. Awaiting
+# each delta also gives the transport natural backpressure.
+StreamCallback = Callable[[str], Awaitable[None]]
 
 
 def hydrate(
@@ -160,16 +164,16 @@ async def _stream_composition(llm, messages: list, stream_cb: StreamCallback):
             buffer.append(event.delta)
             narrative = _partial_narrative("".join(buffer))
             if narrative is not None and len(narrative) > sent:
-                stream_cb(narrative[sent:])
+                await stream_cb(narrative[sent:])
                 sent = len(narrative)
         final = await stream.get_final_completion()
 
     composed = final.choices[0].message.parsed
-    if composed is not None and stream_cb is not None and len(composed.narrative) > sent:
+    if composed is not None and len(composed.narrative) > sent:
         # The tail between the last delta and the parsed result: without this
         # the user can lose the final sentence when the model closes the JSON
         # object in the same chunk as the last of the narrative.
-        stream_cb(composed.narrative[sent:])
+        await stream_cb(composed.narrative[sent:])
     return composed
 
 

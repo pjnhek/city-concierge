@@ -46,6 +46,45 @@ def next_arrival_time(prev_stop: Stop, next_lat: float, next_lng: float) -> date
     return prev_stop.arrival_time + timedelta(minutes=prev_stop.planned_duration_min + walk)
 
 
+def seed_arrival_times(stops: list[Stop], start_time: datetime) -> list[Stop]:
+    """Give every stop a first-pass arrival time from straight-line distance.
+
+    The composer picks places; it is not asked for times, because a time is
+    arithmetic and models are bad at arithmetic. So the stops arrive here with
+    `arrival_time = None` and this walks the chain: stop 0 at `start_time`,
+    each later stop after the previous one's planned duration plus the walk
+    between them.
+
+    These are estimates, and `retime` replaces them with real routing
+    durations. They still have to exist first: the opening-hours check has
+    nothing to check without them, and a booking link needs a time to book.
+
+    A stop missing coordinates cannot contribute a walk, so only its predecessor's
+    dwell time is added. Returns copies; the input is not mutated.
+    """
+    out: list[Stop] = []
+    for index, stop in enumerate(stops):
+        if index == 0:
+            out.append(stop.model_copy(update={"arrival_time": start_time}))
+            continue
+        previous = out[-1]
+        arrival = previous.arrival_time
+        if arrival is None:  # pragma: no cover - index 0 always sets one
+            out.append(stop.model_copy())
+            continue
+        if (
+            previous.latitude is None
+            or previous.longitude is None
+            or stop.latitude is None
+            or stop.longitude is None
+        ):
+            arrival = arrival + timedelta(minutes=previous.planned_duration_min)
+        else:
+            arrival = next_arrival_time(previous, stop.latitude, stop.longitude)
+        out.append(stop.model_copy(update={"arrival_time": arrival}))
+    return out
+
+
 def chain_arrival_times(stops: list[Stop], leg_durations_min: list[float]) -> list[Stop]:
     """Re-chain arrival times from explicit per-leg travel minutes.
 

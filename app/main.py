@@ -1,19 +1,33 @@
-"""FastAPI application.
+"""FastAPI application: /health, /chat (SSE) and /chat/sync.
 
-Phase 03 ships `/health` only. The pipeline endpoints land in phase 04.
+The transport lives here and nothing else does. `app/pipeline/run.py` holds
+the sequence and emits plain (event, data) tuples; this module is the only
+thing that knows what an SSE frame looks like, so the pipeline can be tested
+as a function rather than through an HTTP client.
+
+SSE over POST rather than EventSource: the request carries a message body and
+a serialized prior itinerary, and EventSource is GET-only. The frontend uses
+fetch + ReadableStream (phase 06).
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
 
 from app.config import get_settings
 from app.db import close_db_pool, get_conn
+from app.pipeline.models import Itinerary, PlaceCard
+from app.pipeline.run import PipelineResult, run_pipeline
+from app.query_log import log_query
 
 logger = logging.getLogger(__name__)
 
@@ -52,3 +66,141 @@ def health() -> JSONResponse:
         return JSONResponse(status_code=503, content={"status": "degraded", "db": "error"})
 
     return JSONResponse(content={"status": "ok", "db": "ok"})
+
+
+class ChatRequest(BaseModel):
+    """Compatible in spirit with v1's body.
+
+    `conversation_state` is the serialized prior `Itinerary`, opaque to the
+    client and round-tripped verbatim. Keeping the whole itinerary rather than
+    a session id means the server holds no per-user state, which is what lets
+    the box run one process with no cache.
+    """
+
+    message: str
+    history: list[dict] = Field(default_factory=list)
+    conversation_state: Itinerary | None = None
+
+
+def _sse(event: str, data: dict) -> str:
+    """One SSE frame.
+
+    `json.dumps` with no newlines in the payload is what keeps a frame a
+    frame: a raw newline inside `data:` would terminate the event early, and
+    narrative text is full of them.
+    """
+    return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+
+def _itinerary_payload(result: PipelineResult) -> dict:
+    """The itinerary event: stops plus the display fields the frontend needs."""
+    return {
+        "stops": [
+            PlaceCard(
+                place_id=stop.place_id,
+                name=stop.name,
+                address=stop.address,
+                rating=stop.rating,
+                price_level=stop.price_level,
+                primary_type=stop.primary_type,
+                latitude=stop.latitude,
+                longitude=stop.longitude,
+                arrival_time=stop.arrival_time,
+                rationale=stop.rationale,
+                booking_url=stop.booking_url,
+                booking_provider=stop.booking_provider,
+            ).model_dump(mode="json")
+            for stop in result.itinerary.stops
+        ],
+        "narrative": result.itinerary.narrative,
+    }
+
+
+def _done_payload(result: PipelineResult) -> dict:
+    return {
+        "conversation_state": result.itinerary.model_dump(mode="json"),
+        "caveats": result.caveats,
+        "unresolved_checks": result.violations,
+    }
+
+
+@app.post("/chat")
+async def chat(request: ChatRequest) -> StreamingResponse:
+    """Stream the pipeline as it runs.
+
+    Errors become a terminal `error` event rather than an HTTP status, because
+    by the time one can happen the response has already started with 200 and
+    the status line is long gone. A client that has seen `phase` frames must
+    be told what went wrong in-band.
+    """
+
+    async def event_stream() -> AsyncIterator[str]:
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+        async def emit(event: str, data: dict) -> None:
+            await queue.put(_sse(event, data))
+
+        async def drive() -> None:
+            try:
+                result = await run_pipeline(
+                    request.message,
+                    request.conversation_state,
+                    datetime.now(timezone.utc),
+                    emit,
+                )
+                await queue.put(_sse("itinerary", _itinerary_payload(result)))
+                await queue.put(_sse("done", _done_payload(result)))
+                await log_query(request.message, result)
+            except Exception as exc:  # noqa: BLE001 - must reach the client in-band
+                logger.exception("chat pipeline failed")
+                await queue.put(_sse("error", {"detail": str(exc)}))
+            finally:
+                await queue.put(None)
+
+        task = asyncio.create_task(drive())
+        try:
+            while (frame := await queue.get()) is not None:
+                yield frame
+        finally:
+            # A client that disconnects mid-stream must not leave the pipeline
+            # running: it holds a DB connection and an open OpenAI request.
+            if not task.done():
+                task.cancel()
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            # Caddy and nginx both buffer proxied responses by default, which
+            # turns a stream into one big response at the end.
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/chat/sync")
+async def chat_sync(request: ChatRequest) -> JSONResponse:
+    """The same pipeline, one JSON response. For tests and the eval harness.
+
+    Deliberately the same `run_pipeline` call rather than a parallel
+    implementation: v1's eval harness re-implemented the production message
+    threading and diverged from it twice.
+    """
+    try:
+        result = await run_pipeline(
+            request.message, request.conversation_state, datetime.now(timezone.utc)
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("chat/sync pipeline failed")
+        return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+    await log_query(request.message, result)
+    return JSONResponse(
+        content={
+            "itinerary": _itinerary_payload(result),
+            **_done_payload(result),
+            "llm_calls": result.llm_calls,
+        }
+    )
