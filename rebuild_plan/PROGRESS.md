@@ -5,7 +5,7 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 
 | Phase | Status | Note | Date |
 |---|---|---|---|
-| 00 Oracle signup + A1 capacity | ▶ in progress | account + network + quotas done; instance launch retrying (quota cache) | 2026-08-05 |
+| 00 Oracle signup + A1 capacity | ⏸ blocked: **Out of host capacity** | compartment/VCN/subnet/security-list/quotas all done; only the A1 launch is blocked. Retry with `scripts/oci_launch_retry.sh` | 2026-08-05 |
 | 01 Data rescue | ✅ done | dump verified, 2 locations. Source DB **1163 MB** (size the Oracle volume from this) | 2026-08-05 |
 | 02 Oracle box + DB + backups | ☐ not started | | |
 | 03 Repo scaffold | ☐ not started | | |
@@ -29,9 +29,17 @@ billing. Sizing must be deliberate. Pre-existing: `poc-scraper-mcp` (`VM.Standar
 | VCN | `city-concierge-vcn` 10.1.0.0/16 (deliberately not 10.0.0.0/16, which poc-scraper uses) |
 | Subnet | `city-concierge-public` 10.1.0.0/24, public IPs allowed |
 | Security list | ingress TCP 22 / 80 / 443 + ICMP 3:4 only; **5432 never exposed**; egress all |
-| Instance | `city-concierge` · A1.Flex **2 OCPU / 12 GB**, Ubuntu 22.04 aarch64, 50 GB boot |
+| Instance | `city-concierge` · A1.Flex **2 OCPU / 12 GB**, Ubuntu 22.04 aarch64, 50 GB boot — **not yet launched** |
 | SSH key | `~/.ssh/city_concierge_oracle` (no passphrase — phase 07 CI deploys over SSH) |
 | Public IP | _pending launch_ |
+
+**Launch is blocked on "Out of host capacity"** (HTTP 500 / `InternalError`, message
+`Out of host capacity.`) — the normal A1 response in a busy region, not a misconfiguration.
+Everything else is provisioned and waiting; the only missing step is the instance itself.
+Run `scripts/oci_launch_retry.sh` (add `--allow-fallback` to accept 1 OCPU / 6 GB after ~2h,
+which is still ample for a ~350 MB database). The OCI session token expires after about an
+hour, so the script stops and tells you to re-run `oci session authenticate`; switch the
+profile to API-key auth if you want a genuinely unattended multi-day retry.
 
 ## Decisions log
 
