@@ -1,0 +1,175 @@
+# 04 — Pipeline backend (the core rewrite)
+
+**Goal:** Replace the tool-loop agent with a deterministic pipeline serving `/chat` over
+SSE: **parse → retrieve → compose → validate/repair → retime**. Two LLM calls per request
+typical; composer constrained to server-provided candidates; no LangChain, no adapters,
+no revision loop.
+
+**Prereqs:** Phase 03 merged. Executor: read this whole file, then expand each task into
+a TDD micro-plan at execution time (test → fail → implement → pass → commit). Enter plan
+mode first only if reality conflicts with this spec.
+
+## Interfaces (`app/pipeline/models.py`) — the contract every task shares
+
+```python
+from datetime import datetime
+from pydantic import BaseModel
+
+class SlotSpec(BaseModel):
+    index: int                      # 0-based position in the itinerary
+    category: str                   # "restaurant" | "bar" | "cafe" | "dessert" | "attraction" | ...
+    query_text: str                 # what to embed, e.g. "omakase sushi dinner"
+    price_max: int | None = None    # 1-4, from price_level_rank scale
+
+class PlanSpec(BaseModel):
+    neighborhood: str | None
+    num_stops: int
+    start_time: datetime            # resolved to absolute; "now" injected server-side (v1 date-hallucination lesson, PR #93)
+    walking_budget_min: int | None
+    slots: list[SlotSpec]
+
+class Candidate(BaseModel):
+    place_id: str
+    name: str
+    primary_type: str
+    rating: float | None
+    price_level: int | None
+    lat: float
+    lng: float
+    open_at_target: bool            # precomputed via place_is_open at the slot's ETA
+    walk_min_from_prev: float | None  # haversine estimate; real routing happens in retime
+    summary: str | None             # editorial_summary, truncated ~200 chars
+
+class Stop(BaseModel):
+    slot: int
+    place_id: str
+    arrival_time: datetime
+    rationale: str                  # one sentence, grounded in Candidate fields
+
+class Itinerary(BaseModel):
+    stops: list[Stop]
+    narrative: str                  # the user-facing prose reply
+
+class Violation(BaseModel):
+    check: str                      # e.g. "hallucinated_place_id", "closed_at_arrival"
+    slot: int | None
+    detail: str
+```
+
+## Pipeline functions (exact signatures; one module each)
+
+```python
+# app/pipeline/parse.py — LLM call #1 (structured output)
+async def parse_request(message: str, prior: Itinerary | None, now: datetime) -> PlanSpec: ...
+# Uses openai client.chat.completions.parse(response_format=PlanSpec-shaped schema).
+# Refinement turns: prior itinerary present + message like "make stop 2 cheaper" →
+# PlanSpec that reuses prior stops' categories, marks only the target slot changed
+# (add field: SlotSpec.keep_place_id: str | None — set for untouched slots).
+
+# app/pipeline/retrieve.py — NO LLM; parallel per slot
+async def retrieve_candidates(spec: PlanSpec) -> dict[int, list[Candidate]]: ...
+# Rules (this replaces the agent's tool-choice reasoning):
+#   slot 0: vector search (embed query_text) + neighborhood/category/price filters
+#   slot n>0: nearby-search anchored on slot n-1's top candidate area + category filter,
+#             FALLBACK to vector search if <5 viable nearby
+#   All slots run concurrently via asyncio.gather; embeddings for all slots batched
+#   into ONE OpenAI embeddings call (input=[...]).
+#   Viability pre-filter IN SQL/code before the LLM ever sees candidates:
+#   open at ETA, within price_max, business_status=OPERATIONAL. Return top 8/slot.
+
+# app/pipeline/compose.py — LLM call #2 (structured output, streamed)
+async def compose_itinerary(spec, candidates, *, stream_cb) -> Itinerary: ...
+# Prompt = compact candidate tables (id, name, type, rating, price, open?, walk-min,
+# summary) + hard rule: choose place_id ONLY from these lists; honor keep_place_id slots
+# verbatim. stream_cb receives narrative deltas for SSE passthrough.
+
+# app/pipeline/validate.py — ported checks, pure functions
+def validate(it: Itinerary, spec: PlanSpec, candidates: dict[int, list[Candidate]]) -> list[Violation]: ...
+# Port from v1 checks.py: hallucinated ids (now = "id not in provided candidates"),
+# stop count, category compliance, temporal coherence, geographic coherence/walking
+# budget, constraints, rationale alignment, minimal-edit (refinement turns).
+
+# app/pipeline/repair.py — deterministic first, LLM only as last resort
+def repair(it, violations, candidates) -> tuple[Itinerary, list[Violation]]: ...
+# Substitution: replace a violating stop with the next viable candidate from ITS slot
+# list (v1 swap.py core logic). Only if substitution can't clear a violation, caller may
+# make ONE bounded compose retry with violations appended; then ship with caveats
+# (never loop).
+
+# app/pipeline/retime.py
+async def retime(it: Itinerary) -> Itinerary: ...
+# One Google Directions call chaining real walking legs → corrected arrival_times
+# (port v1 route_legs). Failure = keep haversine estimates, non-fatal.
+```
+
+## HTTP contract (`app/main.py`)
+
+`POST /chat` → `text/event-stream` (SSE over POST — frontend uses fetch + ReadableStream,
+not EventSource). Request body (compatible spirit with v1): `{message, history,
+conversation_state}` where `conversation_state` is the serialized prior `Itinerary | null`
+(opaque to the client, round-tripped verbatim).
+
+Events, in order:
+```
+event: phase      data: {"phase": "parsing" | "retrieving" | "composing" | "validating" | "routing"}
+event: candidates data: {"slot": 0, "places": [{place_id, name, lat, lng}, ...]}   # as each slot resolves; map can render immediately
+event: delta      data: {"text": "..."}                                            # composer narrative tokens
+event: itinerary  data: {Itinerary JSON + per-stop display fields + booking urls}
+event: done       data: {"conversation_state": "...", "caveats": [...]}
+event: error      data: {"detail": "..."}                                          # terminal
+```
+
+Also keep a non-streaming `POST /chat/sync` returning the final JSON (for tests/evals).
+
+## Model config (replaces MLflow)
+
+`configs/model.yaml`:
+```yaml
+parse:   {provider: openai, model: gpt-4o-mini, temperature: 1.0}
+compose: {provider: openai, model: gpt-4o-mini, temperature: 1.0}
+```
+Env overrides: `LLM_PROVIDER`, `LLM_MODEL` apply to both stages. One tiny factory
+(`app/llm.py`, <60 loc): returns an `AsyncOpenAI` client + model name; provider `openai`
+only in this phase — the interface (messages in, parsed pydantic out) is what keeps other
+providers pluggable later. **No per-provider adapter framework. YAGNI.**
+
+## Task order (each = branch-internal commits, TDD)
+
+- [ ] **1.** `models.py` + serialization round-trip tests.
+- [ ] **2.** `retrieve.py` (pure-SQL parts first, embed batching second) — test against the Oracle DB
+  with recorded fixtures for the embedding call. This de-risks the phase: retrieval quality
+  is the product.
+- [ ] **3.** `parse.py` with schema-forced output; tests use a stubbed client (respx or a
+  fake) + 5 recorded real transcripts committed as fixtures.
+- [ ] **4.** `validate.py` port + table-driven tests (steal v1's check test cases).
+- [ ] **5.** `repair.py` substitution + tests (violating stop → next viable; unrepairable →
+  caveat).
+- [ ] **6.** `compose.py` incl. streaming callback; fake-client tests assert
+  candidates-only selection is *validated*, not assumed.
+- [ ] **7.** `retime.py` port + recorded-response test.
+- [ ] **8.** `main.py` SSE orchestration + `/chat/sync`; e2e test with all LLM calls faked
+  asserting the full event sequence.
+- [ ] **9.** Live smoke (real keys, 3 queries incl. one refinement turn): record latency +
+  LLM-call count. Target: **≤3 LLM calls, p50 < 6s end-to-end, first SSE event < 1s.**
+- [ ] **10.** `user_query_log` insert as a background task (port v1 behavior). PR.
+
+## Verification
+
+```bash
+uv run pytest tests/ -v                          # green
+uv run ruff check . && uv run mypy app/
+# Live smoke (needs .env keys):
+uv run python scripts/smoke_chat.py --queries 3   # written in task 9; prints per-request: llm_calls, ttfb, total_s, violations
+grep -rE "langchain|langgraph|mlflow" app/        # no matches
+```
+
+**Exit criteria:** tests green; live smoke hits the latency/call-count targets; refinement
+turn changes only the targeted slot. PR with smoke output pasted.
+
+## Starter prompt
+
+> Read `rebuild_plan/README.md`, `PROGRESS.md`, and `rebuild_plan/04-pipeline-backend.md`.
+> Execute phase 04 task-by-task with strict TDD; the Interfaces section is the contract —
+> don't drift from those signatures without logging a decision in PROGRESS.md. Use Sonnet
+> subagents for test-writing volume; you own compose.py and main.py yourself. Stop and
+> show me the live smoke numbers before opening the PR.
