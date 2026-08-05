@@ -105,7 +105,21 @@ don't re-litigate. Keep it to one line per decision.
   `PATH="/opt/homebrew/opt/postgresql@18/bin:$PATH"` before any `pg_restore`.
 - 2026-08-05 (phase 01): Off-machine copy went to iCloud Drive
   (`~/Library/Mobile Documents/com~apple~CloudDocs/db_backups/city_concierge/`), checksum-verified
-  at the destination against `SHA256SUMS.txt`.
+  at the destination against `SHA256SUMS.txt`. **Caveat for phase 02:** with "Optimize Mac
+  Storage" on, iCloud can evict the local blob and leave a placeholder — the file still lists
+  at full size but must download before it is usable. Restore from the **local** copy
+  (`~/db_backups/city_concierge/city_concierge_2026-08-05.dump`, 151 MB) and treat iCloud as
+  the backup-of-last-resort, not an instant-access source. A third copy on an external disk
+  would be immune to this.
+- 2026-08-05 (phase 00): **A1 launch retry loop** is `scripts/oci_launch_retry.sh`, running
+  detached via `nohup ... > /tmp/a1-launch.log 2>&1 &`. It uses the DEFAULT session-token
+  profile and self-refreshes every ~20 min (good for roughly 24h per browser login). Two
+  things learned building it, both worth keeping: (a) the `[APIKEY]` profile authenticates
+  GET requests but returns **401 on the instance-launch POST** — undiagnosed, so API-key auth
+  is not a working substitute for the session token here; (b) the idempotence check must
+  **fail closed** — an early version tested "list output is non-empty", which an expired-session
+  re-auth prompt on stdout satisfied, so the script reported "instance already exists" and
+  exited without ever launching. Any guard that treats an error as a state reading is a bug.
 - 2026-08-05 (phase 00): **Always Free A1 was halved to 2 OCPU / 12 GB on 2026-06-15**
   (1,500 OCPU-hours + 9,000 GB-hours/month, down from 3,000 + 18,000), shipped as a silent
   docs edit with no announcement. Every pre-June guide saying "4 OCPU / 24 GB free" is stale;
