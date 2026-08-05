@@ -106,14 +106,56 @@ class RetrievalConfig(BaseModel):
     embedding_table: str = "place_embeddings"
 
 
+class StageConfig(BaseModel):
+    """Per-stage overrides. Every field is optional; None means "inherit".
+
+    `04-pipeline-backend.md` specified `parse:`/`compose:` blocks holding a
+    full provider/model/temperature each. Phase 03 had already shipped those
+    three flat at the top level, wired through `load_model_config` with env
+    overrides and tests. Rather than run two config mechanisms, the stage
+    blocks became sparse overrides on top of the flat values: a file that
+    names no stage behaves exactly as it did in phase 03.
+    """
+
+    provider: str | None = None
+    model: str | None = None
+    temperature: float | None = None
+
+
+class ResolvedStage(BaseModel):
+    """A stage's effective settings after overrides are applied."""
+
+    provider: str
+    model: str
+    temperature: float
+
+
 class ModelConfig(BaseModel):
     """Resolved model configuration: `configs/model.yaml` with env on top."""
 
     provider: str = "openai"
     model: str = "gpt-4o-mini"
     temperature: float = 0.0
+    parse: StageConfig = Field(default_factory=StageConfig)
+    compose: StageConfig = Field(default_factory=StageConfig)
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
+
+    def for_stage(self, stage: str) -> ResolvedStage:
+        """Effective provider/model/temperature for one pipeline stage.
+
+        Unknown stage names fall back to the flat defaults rather than
+        raising: a stage added later should degrade to the configured model,
+        not take the request down.
+        """
+        override: StageConfig = getattr(self, stage, None) or StageConfig()
+        return ResolvedStage(
+            provider=override.provider or self.provider,
+            model=override.model or self.model,
+            temperature=(
+                self.temperature if override.temperature is None else override.temperature
+            ),
+        )
 
 
 def load_model_config(

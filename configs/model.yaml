@@ -11,6 +11,21 @@ provider: openai
 model: gpt-4o-mini
 temperature: 0.0
 
+# Per-stage overrides. Anything omitted inherits the flat values above, so
+# deleting these two blocks restores the phase-03 behaviour exactly.
+parse:
+  # Structure extraction. Deterministic on purpose: two identical requests
+  # should produce the same slots.
+  temperature: 0.0
+compose:
+  # Writes the user-facing narrative as well as picking places, so a little
+  # variation reads better. It cannot invent a place whatever the setting is:
+  # app/pipeline/validate.py enforces the candidate lists server-side.
+  #
+  # NOTE: reasoning models accept temperature 1.0 only. Pointing LLM_MODEL at
+  # one means setting this to 1.0 too.
+  temperature: 0.5
+
 embedding:
   provider: openai
   model: text-embedding-3-small
