@@ -95,7 +95,14 @@ class EmbeddingConfig(BaseModel):
 
 
 class RetrievalConfig(BaseModel):
-    k: int = 5
+    # Candidates handed to the composer per slot. Phase 03 declared this and
+    # nothing read it; phase 04 gives it its intended meaning rather than
+    # adding a second per-slot count beside a dead one. 8 is the phase-04
+    # target: enough for the composer to have a real choice and for `repair`
+    # to have a substitute, small enough to keep the prompt compact.
+    k: int = 8
+    # Below this, the relaxation ladder fires for that slot.
+    min_candidates: int = 3
     embedding_table: str = "place_embeddings"
 
 
@@ -144,6 +151,8 @@ def load_model_config(
         config.retrieval.embedding_table = embedding_table
     if retriever_k := env.get("RETRIEVER_K"):
         config.retrieval.k = int(retriever_k)
+    if min_candidates := env.get("MIN_CANDIDATES"):
+        config.retrieval.min_candidates = int(min_candidates)
 
     return config
 

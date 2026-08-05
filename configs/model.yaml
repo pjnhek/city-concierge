@@ -17,8 +17,13 @@ embedding:
   dimensions: 1536
 
 retrieval:
-  # Candidates fetched per retrieval leg before composition.
-  k: 5
+  # Candidates handed to the composer per slot.
+  k: 8
+  # A slot with fewer viable candidates than this triggers the constraint
+  # relaxation ladder (radius -> specificity -> price -> drop the slot).
+  # Raising it makes the ladder fire more eagerly and produces more caveats;
+  # lowering it lets thin slots through un-relaxed.
+  min_candidates: 3
   # The physical table the pgvector queries hit. v1's place_embeddings_v2 is
   # renamed to place_embeddings by scripts/one_time_db_cleanup.sql.
   embedding_table: place_embeddings
