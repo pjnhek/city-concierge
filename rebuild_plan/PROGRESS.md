@@ -72,7 +72,7 @@ Non-DB verification that DID pass, in full (2026-08-05):
 ```
 uv run ruff check .        All checks passed!
 uv run mypy app/           Success: no issues found in 15 source files
-uv run pytest tests/       245 passed, 2 skipped
+uv run pytest tests/       248 passed, 2 skipped
 grep -rE "langchain|langgraph|mlflow" app/ scripts/ pyproject.toml    (no matches)
 ```
 
@@ -202,7 +202,28 @@ don't re-litigate. Keep it to one line per decision.
   setting nothing documents, or a documented setting nothing reads.
 - 2026-08-05 (phase 03): `chain_arrival_times` now raises `ValueError` on too few leg
   durations where v1 raised `IndexError` from an out-of-range index. Retiming with a short
-  leg list is a caller bug and should say so.
+  leg list is a caller bug and should say so. (Cross-AI review flagged this as a fidelity
+  break for a caller catching `IndexError`; no such caller exists. v1's only caller,
+  `app/agent/graph.py:764`, catches bare `Exception`, and `IndexError` appears nowhere in
+  v1's `app/`. Kept.)
+- 2026-08-05 (phase 03): **Cross-AI review** (`codex exec review` against the phase-03 diff)
+  found 2 real defects, both fixed, plus 1 rejected on verification (the `IndexError` item
+  above). It found nothing in `validate.py`, `retrieve.py`, `filters.py`, `booking.py` or
+  `directions.py`, and nothing in the SQL: it independently confirmed the migration and
+  `one_time_db_cleanup.sql` view bodies are byte-identical, the cleanup's drop/rename
+  ordering is valid, and the index/constraint names converge. That is a reading, not a run;
+  03b still has to execute both.
+- 2026-08-05 (phase 03): `Stop.source` is **required**, not defaulted. An earlier draft gave
+  it `= "google_places"`; v1 required it, and the field exists precisely to distinguish
+  Google places from a future editorial source, so a default would let a mapper that forgets
+  it mint false provenance instead of failing validation. `PlaceHit.source` is required for
+  the same reason, so every Stop built from retrieval already carries a real value.
+- 2026-08-05 (phase 03): `return_connection` now degrades to closing the connection when
+  `putconn` hits a pool that was closed after `_pool` was read. Lifespan shutdown can run
+  while a request is in flight; `closeall()` has already closed the socket, but psycopg2
+  raises `PoolError` on the late return, and this is called from a `finally`, where that
+  would replace the request's own exception. Inherited unchanged from v1's `db_pool.py`,
+  which has the identical race. Unrelated `putconn` failures still propagate.
 - 2026-08-05 (phase 00): Boot volume 50 GB, not 100. Post-slimming the DB is ~350 MB, and
   47 GB of the 200 GB free block-storage allowance is already spent on poc-scraper.
 - 2026-08-05 (phase 00): OCI **budgets are alert-only and cannot cap spend**; compartment

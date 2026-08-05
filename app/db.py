@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from threading import Lock
 
 from psycopg2.extensions import connection
-from psycopg2.pool import ThreadedConnectionPool
+from psycopg2.pool import PoolError, ThreadedConnectionPool
 
 from .config import get_settings
 
@@ -85,26 +85,48 @@ def get_connection() -> connection:
     return _ensure_db_pool().getconn()
 
 
+def _close_quietly(conn: connection) -> None:
+    """Close a connection the pool can no longer take back.
+
+    The close can itself raise if psycopg2 already disposed of the socket. The
+    connection is dead either way, and this runs from `finally` blocks during
+    shutdown, where a traceback would mask whatever the request was actually
+    doing.
+    """
+    try:
+        conn.close()
+    except Exception:
+        logger.debug("conn.close() raised while discarding a connection; ignoring.", exc_info=True)
+
+
 def return_connection(conn: connection, *, close: bool = False) -> None:
     """Return a borrowed connection to the shared pool.
 
-    If the pool is already gone (lifespan shutdown ran while a request was in
-    flight), close the connection directly. That close can itself raise if
-    psycopg2 already disposed of the socket; the connection is dead either way
-    and a traceback in shutdown logs helps nobody.
+    Two ways the pool can be gone by the time a request finishes, because
+    lifespan shutdown can run while a request is still in flight:
+
+      * `_pool` is already None, or
+      * `_pool` was read before `close_db_pool()` ran and `putconn` now hits a
+        closed pool. `closeall()` has already closed every socket, so the
+        connection needs no further cleanup, but psycopg2 raises `PoolError`
+        rather than ignoring the late return, and this is called from a
+        `finally` block where that would replace the request's own exception.
+
+    Both degrade to closing the connection directly instead of propagating.
     """
     pool = _pool
     if pool is None:
-        try:
-            conn.close()
-        except Exception:
-            logger.debug(
-                "return_connection: pool already closed and conn.close() raised; ignoring.",
-                exc_info=True,
-            )
+        _close_quietly(conn)
         return
 
-    pool.putconn(conn, close=close)
+    try:
+        pool.putconn(conn, close=close)
+    except PoolError:
+        logger.debug(
+            "return_connection: pool closed between lookup and putconn; discarding connection.",
+            exc_info=True,
+        )
+        _close_quietly(conn)
 
 
 def _return_connection_safely(conn: connection) -> None:

@@ -58,7 +58,9 @@ class TestPlaceIdValidation:
 
     @pytest.mark.parametrize("model", [Stop, PlaceCard])
     def test_models_accept_a_valid_id(self, model):
-        instance = model(place_id=VALID_PID, name="X", rationale="because")
+        # Stop requires `source`; PlaceCard has no such field.
+        extra = {"source": "google_places"} if model is Stop else {}
+        instance = model(place_id=VALID_PID, name="X", rationale="because", **extra)
         assert instance.place_id == VALID_PID
 
 
@@ -97,10 +99,15 @@ class TestDefaultDurationFor:
 
 class TestDefaults:
     def test_stop_defaults(self):
-        stop = Stop(place_id=VALID_PID, name="X", rationale="because")
-        assert stop.source == "google_places"
+        stop = Stop(place_id=VALID_PID, name="X", rationale="because", source="google_places")
         assert stop.planned_duration_min == DEFAULT_STOP_DURATION_MIN_FALLBACK
         assert stop.booking_provider is None
+
+    def test_stop_requires_an_explicit_source(self):
+        # No default: a mapper that forgets `source` must fail rather than
+        # mint false Google provenance for an editorial place.
+        with pytest.raises(ValidationError, match="source"):
+            Stop(place_id=VALID_PID, name="X", rationale="because")
 
     def test_constraints_default_to_a_walkable_evening(self):
         constraints = UserConstraints()

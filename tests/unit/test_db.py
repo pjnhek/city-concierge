@@ -7,6 +7,7 @@ that happens *before* psycopg2 opens a socket, or about pool bookkeeping.
 from __future__ import annotations
 
 import pytest
+from psycopg2.pool import PoolError
 
 from app import db
 
@@ -59,6 +60,39 @@ class TestReturnConnection:
                 raise RuntimeError("socket already disposed")
 
         db.return_connection(ExplodingConn())  # type: ignore[arg-type]
+
+    def test_discards_connection_when_pool_closes_mid_return(self, monkeypatch):
+        # Shutdown can run between reading `_pool` and calling putconn. The
+        # pool has already closed every socket, but psycopg2 raises PoolError
+        # on the late return -- and this runs inside a `finally`, so letting it
+        # propagate would replace whatever exception the request was raising.
+        class ClosedPool:
+            def putconn(self, conn, close=False):
+                raise PoolError("connection pool is closed")
+
+        class FakeConn:
+            def __init__(self):
+                self.closed_count = 0
+
+            def close(self):
+                self.closed_count += 1
+
+        monkeypatch.setattr(db, "_pool", ClosedPool())
+        conn = FakeConn()
+        db.return_connection(conn)  # type: ignore[arg-type]
+
+        assert conn.closed_count == 1
+
+    def test_does_not_swallow_unrelated_pool_errors(self, monkeypatch):
+        # Only the closed-pool race is recoverable. A genuine bug (e.g.
+        # returning a connection this pool never issued) must still surface.
+        class AngryPool:
+            def putconn(self, conn, close=False):
+                raise ValueError("returning a connection from the wrong pool")
+
+        monkeypatch.setattr(db, "_pool", AngryPool())
+        with pytest.raises(ValueError, match="wrong pool"):
+            db.return_connection(object())  # type: ignore[arg-type]
 
 
 class TestReturnConnectionSafely:

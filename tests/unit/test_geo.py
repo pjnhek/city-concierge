@@ -30,6 +30,7 @@ def _stop(place_id: str, **overrides) -> Stop:
         "place_id": place_id,
         "name": "Somewhere",
         "rationale": "because",
+        "source": "google_places",
         "planned_duration_min": 60,
     }
     return Stop(**{**defaults, **overrides})

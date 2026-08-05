@@ -127,7 +127,12 @@ class Stop(BaseModel):
     arrival_time: datetime | None = None
     planned_duration_min: int = DEFAULT_STOP_DURATION_MIN_FALLBACK
     rationale: str
-    source: str = "google_places"
+    # Required, as in v1, and deliberately not defaulted: the field exists to
+    # distinguish 'google_places' from a future 'editorial' source, and a
+    # default would let a mapper that forgets it mint false Google provenance
+    # instead of failing validation. `PlaceHit.source` is required for the
+    # same reason, so every Stop built from retrieval already has a real value.
+    source: str
     latitude: float | None = None
     longitude: float | None = None
     primary_type: str | None = None
