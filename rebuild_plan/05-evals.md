@@ -56,6 +56,22 @@ evals/
   Gates: `committed_rate = 1.0` (pipeline always returns an itinerary — decisiveness is
   now structural, not a model behavior to gate!), `p50 latency < 6s`, `llm_calls <= 3`.
 
+  **Caveat:** `committed_rate = 1.0` is only honest if unsatisfiable queries are excluded
+  from it. Phase 04's ladder deliberately returns *no* itinerary for a genuinely impossible
+  request, and that is correct behavior, not a failure. Keep those cases in a separate
+  `unsatisfiable` split gated on "returned no itinerary AND explained why".
+
+- [ ] **3b. Relaxation honesty** (deterministic, free): a small split of over-constrained
+  queries run through `/chat/sync`. Two scores:
+  - `relaxation_reported` — every `Relaxation` the pipeline applied appears in the response
+    caveats. **Gate: 1.0.** A silent relaxation is the system lying about what it searched.
+  - `relaxation_restraint` — fraction of *ordinary* golden-set queries that trigger zero
+    relaxations. **Gate: ≥ 0.9.** If the ladder fires constantly on reasonable queries, the
+    base retrieval is too narrow and the ladder is masking it rather than rescuing it.
+
+  These two pull against each other on purpose: the first stops the system hiding what it
+  did, the second stops it papering over bad retrieval.
+
 - [ ] **4. `evals/check_gates.py`** — reads newest results JSONL vs `gates.yaml`, exit 1 on
   breach. Wire into Makefile (`make eval`) and CI as a manual/nightly job (layer 1 runs
   on every PR — it's free; layers 2–3 on demand).

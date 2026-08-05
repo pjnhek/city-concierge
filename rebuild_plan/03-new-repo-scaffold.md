@@ -38,10 +38,11 @@ city_concierge_v2/
     __init__.py
     main.py               # FastAPI app; /health only in this phase
     config.py             # pydantic-settings; env-driven; NO MLflow fields
-    db.py                 # psycopg2 pool: get_conn() ctx manager (port from v1 app/db.py)
+    db.py                 # psycopg2 pool: get_conn() ctx manager (v1 app/db.py + app/db_pool.py, merged)
+    geo.py                # haversine + arrival-time chaining (from v1 app/agent/planning.py)
     pipeline/
       __init__.py
-      models.py           # (phase 04)
+      models.py           # Stop/UserConstraints/Itinerary (from v1 app/agent/state.py, minus the graph)
       embed.py            # build_embedding + lru cache  (from v1 app/retriever.py)
       filters.py          # from v1 app/tools/filters.py
       retrieve.py         # SQL bodies from v1 app/tools/retrieval.py, as plain functions
@@ -52,12 +53,15 @@ city_concierge_v2/
       booking.py          # from v1 app/tools/booking.py
     prompts.py            # (phase 04)
   alembic/                # fresh single baseline migration (schema below)
+  alembic.ini
   configs/
     model.yaml            # provider/model/temperature — replaces MLflow registry
   scripts/
     ingest_places.py      # from v1 scripts/ingest_places_sf.py
     embed_places.py       # from v1 scripts/embed_places_pgvector_v2.py (target table: place_embeddings)
+    one_time_db_cleanup.sql
   tests/
+    conftest.py           # autouse fixture clearing the process-wide lru_caches
     unit/
     e2e/
   frontend/               # (phase 06; empty dir + .gitkeep)
@@ -93,22 +97,26 @@ Keep that cleanup script in `scripts/one_time_db_cleanup.sql` for auditability.
 
 ## Tasks
 
-- [ ] **1.** Scaffold the tree above into the existing repo, `pyproject.toml`
+- [x] **1.** Scaffold the tree above into the existing repo, `pyproject.toml`
   (poetry or uv — pick uv for v2; faster and simpler), ruff config copied from v1
   values, `.env.example` with: `DATABASE_URL`, `OPENAI_API_KEY`,
   `GOOGLE_PLACES_API_KEY`, `GOOGLE_DIRECTIONS_API_KEY`, `LLM_PROVIDER`, `LLM_MODEL`. Commit.
-- [ ] **2.** Port `config.py` + `db.py` (strip MLflow/Cloud-SQL fields; `DATABASE_URL` only,
+- [x] **2.** Port `config.py` + `db.py` (strip MLflow/Cloud-SQL fields; `DATABASE_URL` only,
   plus optional `POSTGRES_*` fallback if trivial). Unit test: `resolve_database_url`
   precedence. Commit.
-- [ ] **3.** Write the baseline alembic migration for the slimmed schema; write
+- [~] **3.** Write the baseline alembic migration for the slimmed schema; write
   `scripts/one_time_db_cleanup.sql`; run cleanup + `alembic stamp head` against the box;
   verify with `alembic current` and the phase-02 sanity SQL (adjusted for renamed table). Commit.
-- [ ] **4.** Port modules per the tree, one commit per module, with their most valuable v1
+  **Written, NOT run.** Migration `a1f4c9d20e11` + `scripts/one_time_db_cleanup.sql` exist and
+  have been read-reviewed; neither has touched a database. Finish in 03b.
+- [x] **4.** Port modules per the tree, one commit per module, with their most valuable v1
   unit tests rewritten to the new import paths (target: the *behavioral* tests for
   filters/checks, not the mock-heavy graph tests). Dispatch Sonnet subagents for the bulk
   port; orchestrator reviews each diff for leftover langchain/mlflow imports.
-- [ ] **5.** `app/main.py` with `/health` hitting `SELECT 1` on the box. e2e smoke test. Commit.
-- [ ] **6.** Update `PROGRESS.md`, push, open PR #1.
+- [~] **5.** `app/main.py` with `/health` hitting `SELECT 1` on the box. e2e smoke test. Commit.
+  **Written, smoke test never run green.** `tests/e2e/test_health.py` skips without
+  `DATABASE_URL`; it is deliberately unmocked, so it proves nothing until the box exists.
+- [x] **6.** Update `PROGRESS.md`, push, open PR #1 (scoped to what landed).
 
 ## Verification
 
@@ -121,6 +129,22 @@ curl -s localhost:8001/health            # {"status":"ok","db":"ok"}
 ```
 
 **Exit criteria:** all four pass; PR open.
+
+**Split-run status (2026-08-05):** the first three commands pass — ruff clean, mypy clean on
+15 source files, `240 passed, 2 skipped` (the 2 skips are the `/health` e2e pair), grep returns
+no matches. The fourth was **not run**: it needs the Oracle Postgres, which phase 02 has not
+provisioned. Do not treat this phase as fully verified until 03b runs command four plus task
+3's `alembic current`.
+
+## 03b — the deferred half (run once phase 02 is green)
+
+1. `psql ... < scripts/one_time_db_cleanup.sql` on the box, then work through the sanity
+   checks in its trailing comment block.
+2. `make stamp-head` with `DATABASE_URL` pointed at the box, then `uv run alembic current`
+   (expect `a1f4c9d20e11 (head)`).
+3. `DATABASE_URL=... uv run pytest tests/e2e -v` — the two skips must turn into passes.
+4. `uv run uvicorn app.main:app --port 8001 &` + `curl -s localhost:8001/health`.
+5. Flip tasks 3 and 5 above to `[x]` and update `PROGRESS.md`.
 
 ## Starter prompt
 

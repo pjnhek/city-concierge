@@ -1,0 +1,24 @@
+# Model configuration — replaces v1's MLflow registry.
+#
+# Precedence: environment variables (LLM_PROVIDER, LLM_MODEL, ...) override
+# these values. This file is the checked-in default so a fresh clone runs
+# without a populated .env.
+#
+# v2's architecture must work with any structured-output-capable model;
+# gpt-4o-mini is the cheap/fast anchor, not a hard dependency.
+
+provider: openai
+model: gpt-4o-mini
+temperature: 0.0
+
+embedding:
+  provider: openai
+  model: text-embedding-3-small
+  dimensions: 1536
+
+retrieval:
+  # Candidates fetched per retrieval leg before composition.
+  k: 5
+  # The physical table the pgvector queries hit. v1's place_embeddings_v2 is
+  # renamed to place_embeddings by scripts/one_time_db_cleanup.sql.
+  embedding_table: place_embeddings

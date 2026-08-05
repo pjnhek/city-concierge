@@ -7,8 +7,8 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 |---|---|---|---|
 | 00 Oracle signup + A1 capacity | ⏸ blocked: **Out of host capacity** | compartment/VCN/subnet/security-list/quotas all done; only the A1 launch is blocked. Retry with `scripts/oci_launch_retry.sh` | 2026-08-05 |
 | 01 Data rescue | ✅ done | dump verified, 2 locations. Source DB **1163 MB** (size the Oracle volume from this) | 2026-08-05 |
-| 02 Oracle box + DB + backups | ☐ not started | | |
-| 03 Repo scaffold | ☐ not started | | |
+| 02 Oracle box + DB + backups | ⏸ blocked: waiting on 00 (A1 capacity) | | |
+| 03 Repo scaffold | ▶ split-run: tasks 1, 2, 4, 6 done; **3 and 5 written but UNVERIFIED** | no DB exists, so the alembic stamp and the `/health` smoke test have never run. See "Phase 03 deferred items" below | 2026-08-05 |
 | 04 Pipeline backend | ☐ not started | | |
 | 05 Evals | ☐ not started | | |
 | 06 Frontend | ☐ not started | | |
@@ -51,10 +51,48 @@ tail -f /tmp/a1-launch.log
 
 Note: a freshly uploaded API key takes ~1 minute to propagate before it authenticates.
 
+## Phase 03 deferred items (nothing here has touched a database)
+
+Phase 03 ran split per the table at the top of `03-new-repo-scaffold.md`. Three artifacts
+exist, compile, and have been read-reviewed, but **none of them has been executed against
+Postgres**, because phase 02 is blocked. Do not read the green test suite as covering them.
+
+| Artifact | State | What still has to happen |
+|---|---|---|
+| `alembic/versions/..._a1f4c9d20e11_baseline_slimmed_schema.py` | written, never applied | `alembic upgrade head` on a fresh DB, or `stamp head` on the restored box |
+| `scripts/one_time_db_cleanup.sql` | written, never run | run it on the box, then its trailing sanity-check block |
+| `app/main.py:/health` + `tests/e2e/test_health.py` | written, test **skipped** | `DATABASE_URL=... uv run pytest tests/e2e` must turn 2 skips into 2 passes |
+
+The e2e test is deliberately **not** mocked. A monkeypatched `get_conn` would have made this
+check green while proving nothing about the connection string, the pool, or the Postgres on
+the other end. It skips instead, loudly, and `pytest -v` names it as skipped.
+
+Non-DB verification that DID pass, in full (2026-08-05):
+
+```
+uv run ruff check .        All checks passed!
+uv run mypy app/           Success: no issues found in 15 source files
+uv run pytest tests/       248 passed, 2 skipped
+grep -rE "langchain|langgraph|mlflow" app/ scripts/ pyproject.toml    (no matches)
+```
+
+The fourth verification command (`uvicorn` + `curl /health`) was **not run**. The 03b
+checklist at the bottom of the phase file is the exact list of what closes this out.
+
 ## Decisions log
 
 Record any deviation from the plan files here (what changed, why), so later sessions
 don't re-litigate. Keep it to one line per decision.
+
+- 2026-08-05 (phase 04/05 spec): Added a **constraint relaxation ladder** to `retrieve.py`
+  (`04-pipeline-backend.md`, new section + task 2b) and matching evals (`05-evals.md` 3b).
+  Reason: flailing out of an over-constrained query is the one capability the v1 agent loop
+  provided for free, and the pipeline replaces it with nothing. Real city queries
+  over-constrain constantly, so without it the pipeline returns short or empty itineraries
+  and looks broken. Ladder order radius -> specificity -> price(+1 max) -> drop slot; opening
+  hours, business status, and dietary constraints are NEVER relaxed; every relaxation must
+  surface in the response caveats. Gated by `relaxation_reported = 1.0` (no silent
+  relaxation) and `relaxation_restraint >= 0.9` (the ladder must not mask weak retrieval).
 
 - 2026-07-15: Plan authored from the v1 codebase review (3 explorer reports). DB target: Neon.
 - 2026-08-05: Infra retargeted from Neon + Render + Vercel to a single Oracle Cloud Always
@@ -124,6 +162,78 @@ don't re-litigate. Keep it to one line per decision.
   (1,500 OCPU-hours + 9,000 GB-hours/month, down from 3,000 + 18,000), shipped as a silent
   docs edit with no announcement. Every pre-June guide saying "4 OCPU / 24 GB free" is stale;
   on this PAYG tenancy 4/24 would bill roughly $25-30/month. Instance sized 2/12.
+- 2026-08-05 (phase 03): **`ItineraryState` does not survive the port.** v1's graph state
+  carried LangChain `BaseMessage`s under a LangGraph `add_messages` reducer plus step
+  counters, revision hints and forced-commit telemetry, all of which existed to drive the
+  tool loop. Every check in `checks.py` only ever read `state.stops` and `state.constraints`,
+  so v2 defines `Itinerary{constraints, stops}` in `app/pipeline/models.py` and the checks
+  take that. A unit test asserts `Itinerary.model_fields == {"constraints", "stops"}` so the
+  loop cannot creep back in through this door.
+- 2026-08-05 (phase 03): Two files were added that the phase-03 target tree did not list,
+  because the port does not compile without them. `app/pipeline/models.py` was scheduled for
+  phase 04, but `validate.py` needs `Stop`/`UserConstraints`; it holds the non-graph subset of
+  v1 `app/agent/state.py`. `app/geo.py` (v1 `app/agent/planning.py`) sits at app level, not
+  under `pipeline/`, because both `pipeline/validate.py` and `services/directions.py` need
+  `haversine_m` and neither is a parent of the other. v1's `remaining_walking_budget_m` and
+  `suggested_radius_m` were dropped with the loop that sized the next tool call.
+- 2026-08-05 (phase 03): `refinement_minimal_edit` **dropped** (the phase file authorized
+  this). It was ~230 of `checks.py`'s 631 lines, coupled to eval-harness
+  `state.scratch['refinement_context']` / `['prior_committed_stops']` payloads and to a
+  multi-turn refinement flow v2 does not have. The other 9 checks ported intact. It comes
+  back if and when v2 gains a refinement turn.
+- 2026-08-05 (phase 03): `itinerary_violations` still **fails open** on DB errors (a check
+  that cannot reach Postgres is skipped, not counted as a violation). In v1 that was benign:
+  the check ran inside the revision loop, so a blind pass had a loop behind it. In v2 this
+  function IS the runtime guard, with nothing after it, so a DB outage ships an unvalidated
+  itinerary. Behavior ported unchanged on purpose. **Phase 04 must decide** whether a subset
+  (at minimum `no_hallucinated_place_ids`) should fail closed instead.
+- 2026-08-05 (phase 03): `BookingProvider` is v1's `Provider` literal exactly:
+  `resy | tock | opentable | google_maps | unknown`. An earlier draft invented
+  `yelp | website`; v1 has no Yelp detection anywhere in the tree, and `google_maps` vs
+  `unknown` are two different frontend buttons ("Open in Google Maps" vs "Open venue
+  website"), so collapsing them would mislabel the affordance. Caught by the porting
+  subagent, which stopped rather than reshaping shared type surface.
+- 2026-08-05 (phase 03): The ingest script **loses query-level resumability**. v2's schema
+  drops `places_ingest_query_checkpoints`, `places_ingest_query_proposals` and
+  `place_query_hits`, so an interrupted run restarts from the first seed query. `upsert_places`
+  is idempotent, so a restart re-spends Google API calls but does not duplicate rows. The
+  phase file said to prefer simplifying the script over re-adding a table; this is the cost.
+- 2026-08-05 (phase 03): `configs/model.yaml` is wired into `app/config.py` via
+  `load_model_config()`, with env vars overriding the file. Without that the file would be
+  decoration and phase 04 would have to invent the loader. `app/db_pool.py` was merged into
+  `app/db.py` (the v1 split existed to isolate FastAPI wiring; v2 has one dependency
+  function). There is deliberately no module-level `settings` singleton in v2.
+- 2026-08-05 (phase 03): `.env.example` claimed to document every variable the app reads and
+  did not: eight were missing (`EMBEDDING_MODEL`, `EMBEDDING_TABLE`, `RETRIEVER_K`,
+  `LLM_TEMPERATURE`, the two `DB_POOL_*`, `API_TITLE`, `API_VERSION`). `EMBEDDING_MODEL`
+  matters most, because `scripts/embed_places.py` now reads it instead of v1's separate
+  `PLACES_EMBED_MODEL` so there is one source of truth for the embedding model.
+  `tests/unit/test_env_example.py` now fails the build on drift in either direction: a
+  setting nothing documents, or a documented setting nothing reads.
+- 2026-08-05 (phase 03): `chain_arrival_times` now raises `ValueError` on too few leg
+  durations where v1 raised `IndexError` from an out-of-range index. Retiming with a short
+  leg list is a caller bug and should say so. (Cross-AI review flagged this as a fidelity
+  break for a caller catching `IndexError`; no such caller exists. v1's only caller,
+  `app/agent/graph.py:764`, catches bare `Exception`, and `IndexError` appears nowhere in
+  v1's `app/`. Kept.)
+- 2026-08-05 (phase 03): **Cross-AI review** (`codex exec review` against the phase-03 diff)
+  found 2 real defects, both fixed, plus 1 rejected on verification (the `IndexError` item
+  above). It found nothing in `validate.py`, `retrieve.py`, `filters.py`, `booking.py` or
+  `directions.py`, and nothing in the SQL: it independently confirmed the migration and
+  `one_time_db_cleanup.sql` view bodies are byte-identical, the cleanup's drop/rename
+  ordering is valid, and the index/constraint names converge. That is a reading, not a run;
+  03b still has to execute both.
+- 2026-08-05 (phase 03): `Stop.source` is **required**, not defaulted. An earlier draft gave
+  it `= "google_places"`; v1 required it, and the field exists precisely to distinguish
+  Google places from a future editorial source, so a default would let a mapper that forgets
+  it mint false provenance instead of failing validation. `PlaceHit.source` is required for
+  the same reason, so every Stop built from retrieval already carries a real value.
+- 2026-08-05 (phase 03): `return_connection` now degrades to closing the connection when
+  `putconn` hits a pool that was closed after `_pool` was read. Lifespan shutdown can run
+  while a request is in flight; `closeall()` has already closed the socket, but psycopg2
+  raises `PoolError` on the late return, and this is called from a `finally`, where that
+  would replace the request's own exception. Inherited unchanged from v1's `db_pool.py`,
+  which has the identical race. Unrelated `putconn` failures still propagate.
 - 2026-08-05 (phase 00): Boot volume 50 GB, not 100. Post-slimming the DB is ~350 MB, and
   47 GB of the 200 GB free block-storage allowance is already spent on poc-scraper.
 - 2026-08-05 (phase 00): OCI **budgets are alert-only and cannot cap spend**; compartment
