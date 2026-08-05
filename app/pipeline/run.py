@@ -184,6 +184,18 @@ async def run_pipeline(
     itinerary = Itinerary(constraints=spec.constraints)
     validation = ValidationResult()
     extra_instructions: str | None = None
+    # The retry is a second OPINION, not a replacement. A model told "your
+    # last answer had problems" can easily come back with different, worse
+    # problems, and shipping the newer answer purely because it is newer would
+    # make the retry a coin flip that sometimes costs quality. Keep whichever
+    # attempt validated best; ties go to the earlier one, whose narrative is
+    # the one the user already watched stream.
+    best: tuple[Itinerary, ValidationResult] | None = None
+
+    def remember(it: Itinerary, result: ValidationResult) -> None:
+        nonlocal best
+        if best is None or len(result.violations) < len(best[1].violations):
+            best = (it, result)
 
     for attempt in range(MAX_COMPOSE_ATTEMPTS):
         itinerary = await compose_itinerary(
@@ -206,6 +218,7 @@ async def run_pipeline(
 
         await emit("phase", {"phase": "validating"})
         validation = validate(itinerary, spec, retrieval.candidates, retrieval.unfilled_slots)
+        remember(itinerary, validation)
         if not validation.violations:
             break
 
@@ -227,12 +240,15 @@ async def run_pipeline(
         # Re-validate rather than trusting the repair: swapping a stop can fix
         # the violation it targeted and break a neighbouring leg's walk.
         validation = validate(itinerary, spec, retrieval.candidates, retrieval.unfilled_slots)
+        remember(itinerary, validation)
         if not validation.violations:
             break
 
         if attempt + 1 < MAX_COMPOSE_ATTEMPTS:
             extra_instructions = _retry_instructions(validation)
 
+    if best is not None:
+        itinerary, validation = best
     caveats += validation.caveats
 
     await emit("phase", {"phase": "routing"})

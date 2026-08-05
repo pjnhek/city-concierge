@@ -179,11 +179,11 @@ providers pluggable later. **No per-provider adapter framework. YAGNI.**
 
 ## Task order (each = branch-internal commits, TDD)
 
-- [ ] **1.** `models.py` + serialization round-trip tests.
-- [ ] **2.** `retrieve.py` (pure-SQL parts first, embed batching second) — test against the Oracle DB
+- [x] **1.** `models.py` + serialization round-trip tests.
+- [x] **2.** `retrieve.py` (pure-SQL parts first, embed batching second) — test against the Oracle DB
   with recorded fixtures for the embedding call. This de-risks the phase: retrieval quality
   is the product.
-- [ ] **2b.** Relaxation ladder in `retrieve.py`, returning `RetrievalResult`. TDD it with
+- [x] **2b.** Relaxation ladder in `retrieve.py`, returning `RetrievalResult`. TDD it with
   deliberately unsatisfiable specs against the real corpus. Tests must cover, at minimum:
   a clean retrieval emits **zero** relaxations; each ladder step fires in isolation and in
   order; `price` never relaxes more than one level; `open_at_target`, `business_status`, and
@@ -191,22 +191,22 @@ providers pluggable later. **No per-provider adapter framework. YAGNI.**
   honest failure rather than an empty itinerary; every applied relaxation reaches the `done`
   event's `caveats`. Assert on the emitted `Relaxation` list, not just the candidate counts —
   a relaxation that works but isn't reported is the bug this whole section exists to prevent.
-- [ ] **3.** `parse.py` with schema-forced output; tests use a stubbed client (respx or a
+- [x] **3.** `parse.py` with schema-forced output; tests use a stubbed client (respx or a
   fake) + 5 recorded real transcripts committed as fixtures.
-- [ ] **4.** `validate.py` port + table-driven tests (steal v1's check test cases).
-- [ ] **5.** `repair.py` substitution + tests (violating stop → next viable; unrepairable →
+- [x] **4.** `validate.py` port + table-driven tests (steal v1's check test cases).
+- [x] **5.** `repair.py` substitution + tests (violating stop → next viable; unrepairable →
   caveat).
-- [ ] **6.** `compose.py` incl. streaming callback; fake-client tests assert
+- [x] **6.** `compose.py` incl. streaming callback; fake-client tests assert
   candidates-only selection is *validated*, not assumed.
-- [ ] **7.** `retime.py` port + recorded-response test.
-- [ ] **8.** `main.py` SSE orchestration + `/chat/sync`; e2e test with all LLM calls faked
+- [x] **7.** `retime.py` port + recorded-response test.
+- [x] **8.** `main.py` SSE orchestration + `/chat/sync`; e2e test with all LLM calls faked
   asserting the full event sequence.
-- [ ] **9.** Live smoke (real keys, **4** queries: one ordinary, one refinement turn, one
+- [~] **9.** Live smoke (real keys, **4** queries: one ordinary, one refinement turn, one
   deliberately over-constrained that must trigger the ladder, one impossible that must fail
   honestly): record latency + LLM-call count. Target: **≤3 LLM calls, p50 < 6s end-to-end,
   first SSE event < 1s.** The over-constrained query must return a usable itinerary *with*
   caveats naming what was relaxed; the impossible one must return no itinerary and say why.
-- [ ] **10.** `user_query_log` insert as a background task (port v1 behavior). PR.
+- [x] **10.** `user_query_log` insert as a background task (port v1 behavior). PR.
 
 ## Verification
 

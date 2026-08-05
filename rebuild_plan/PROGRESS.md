@@ -117,6 +117,83 @@ don't re-litigate. Keep it to one line per decision.
   surface in the response caveats. Gated by `relaxation_reported = 1.0` (no silent
   relaxation) and `relaxation_restraint >= 0.9` (the ladder must not mask weak retrieval).
 
+- 2026-08-05 (phase 04): **Three bugs found by RUNNING the pipeline, none findable by unit
+  test.** (a) pgvector's HNSW scan takes its `ef_search` nearest vectors and applies the WHERE
+  clause afterwards, so a selective filter returned zero rows while matching rows existed
+  ("cafes open at 03:00" is 2 of 5,855). That lands on the relaxation ladder, whose entire job
+  is tightly-filtered slots: every rung came back empty and the slot was reported as an honest
+  "could not find anything" while the data was there. Fixed with pgvector 0.8 iterative index
+  scans (`hnsw.iterative_scan = strict_order`, `max_scan_tuples = 20000`), pinned by a unit
+  test and a corpus test. (b) Composed stops had no `arrival_time`, because the model is not
+  asked for times; `temporal_coherence` silently passes a stop with no arrival time, so the
+  opening-hours check would have verified nothing. `geo.seed_arrival_times` now lays down
+  haversine estimates before validation. (c) `repair` substituted candidates guaranteed to
+  fail: retrieval's category filter matches the `types[]` array (deliberately broad) while
+  `category_matches` reads `primary_type`, so a bar slot's list holds a "Californian
+  Restaurant". It now prefers a candidate that will not immediately violate.
+
+- 2026-08-05 (phase 04): **A requested category resolved differently in retrieval and in
+  validation**, so a correct bar in a slot categorised `"bar"` was a `category_compliance`
+  violation on EVERY request, dispatching `repair` after a mismatch that never happened.
+  `SlotSpec.category` allows three spellings and `parse` emits the bare family name; retrieval
+  had a private lookup for that, validation went through `family_of`, which only knows the
+  Title Case values from the `primary_type` column. Single-sourced as
+  `filters.family_for_request`. An uninterpretable category (e.g. "ramen", which names no
+  family) now ABSTAINS rather than reporting a violation `repair` could never clear. Surfaced
+  by a cross-AI test-writing pass that reported it as a harmless asymmetry; it was live.
+
+- 2026-08-05 (phase 04): **The phase file's retrieval spec contradicted itself** and was
+  resolved toward concurrency. It says slot n anchors on "slot n-1's top candidate" AND that
+  all slots run concurrently; chaining n on n-1 serialises the fan-out. Slots 1..n now anchor
+  on **slot 0**, which keeps one wave and also keeps the itinerary compact rather than letting
+  it drift across the city one hop at a time. Slots n>0 use `semantic_search` with a radius
+  filter rather than `nearby()`: `nearby` orders by distance alone, so "dessert near dinner"
+  returns the closest dessert place rather than the best one within walking distance.
+  `nearby()` stays exported and tested for `repair`-style nearest-first callers.
+
+- 2026-08-05 (phase 04): **Validation failure modes split** (product call, user decision). The
+  seven pure checks FAIL CLOSED; the two DB-backed ones (`temporal_coherence`,
+  `constraints_satisfied`) FAIL OPEN with a user-visible caveat. Phase 04's redefinition of
+  hallucinated-IDs as "not in the candidate lists" makes the load-bearing check pure, so
+  failing closed on it costs nothing. `validate()` returns a `ValidationResult{violations,
+  caveats, unverified_checks}` rather than the spec's `list[Violation]`, because a caveat must
+  NOT drive repair: there is nothing to repair about a database being unreachable, and letting
+  one trigger the bounded compose retry spends an LLM call to re-learn that Postgres is down.
+  It also takes a 4th arg `unfilled_slots`, so a slot the ladder honestly dropped is not
+  counted a second time as a stop-count violation.
+
+- 2026-08-05 (phase 04): **The ladder's pure decision logic lives in `app/pipeline/relax.py`**,
+  not inside `retrieve.py` as the phase file said. Separating "what to try next" from "go get
+  it" is what lets the never-relax rules be tested without a corpus, which matters because
+  those are safety properties: a test that depends on corpus contents is how a safety rule
+  quietly stops being tested. Opening hours, business status and dietary requirements are not
+  expressible as rungs at all -- they live in the base filters every rung shares -- so no code
+  path can relax one. Verified by mutation: dropping dietary protection, bumping price two
+  levels, and applying a relaxation without reporting it each turn the suite red.
+
+- 2026-08-05 (phase 04): **`UserConstraints.must_be_open` is deliberately not honoured.**
+  Retrieval always filters on opening hours at the slot's estimated arrival, because the plan
+  puts openness in the never-relaxed set and "a closed restaurant is not a weaker match, it is
+  a bad recommendation" should not be switchable off by accident. That is also what makes
+  `Candidate.open_at_target` true by construction.
+
+- 2026-08-05 (phase 04): **Dietary requirements are only partly enforceable, and the response
+  says so.** `serves_vegetarian` is the one dietary column in the schema, so vegan/vegetarian
+  bind a real filter; halal, kosher and gluten-free have no column and can only ride the query
+  text into the vector search. `retrieve.unenforceable_dietary` surfaces those as a caveat
+  rather than letting the answer imply a guarantee the data cannot support.
+
+- 2026-08-05 (phase 04): **`retrieval.k` was dead config in phase 03** -- declared, wired
+  through env, read by nothing. Phase 04 gave it its intended meaning (candidates per slot,
+  default 8) rather than adding a second knob beside a dead one. `MIN_CANDIDATES` is new and
+  documented in `.env.example`.
+
+- 2026-08-05 (phase 04): **`retime` diverges from v1 on missing coordinates.** v1's node was
+  all-or-nothing: unless every stop had lat/lng it kept every haversine estimate. v2 routes
+  the geocoded run and leaves the rest untouched, because one place missing coordinates is a
+  hydration gap, not a routing failure, and should not discard real routing for every other
+  stop.
+
 - 2026-08-05 (phase 04, task 1): **models.py collision resolved by splitting composer output
   from pipeline state**, not by picking one of the two `Stop` shapes. The phase-04 spec's
   `Stop{slot, place_id, arrival_time, rationale}` is really the *composer's output schema*, so
