@@ -347,6 +347,40 @@ def family_of(primary_type: str | None) -> str | None:
     return None
 
 
+def family_for_request(value: str | None) -> str | None:
+    """Resolve a REQUESTED category to a family, whichever spelling it arrives in.
+
+    `family_of` answers a different question: it maps a value that came out of
+    the `primary_type` COLUMN, which is always Title Case. A requested
+    category comes from the parser instead, and `SlotSpec.category` allows
+    three spellings that all mean the same thing:
+
+        "Cocktail Bar"   a Google primary_type      -> family_of
+        "bar"            a bare family name         -> the family table's keys
+        "wine_bar"       a snake_case types[] value -> family_of_types
+
+    Single-sourced because the retrieval filter and the category-compliance
+    check must agree on what a slot asked for. They did not: retrieval carried
+    its own bare-name lookup while validation went through `family_of` alone,
+    so a slot categorised "bar" was filtered correctly and then reported as a
+    category violation on every single request, sending `repair` after a
+    mismatch that never happened.
+
+    Returns None when the value names no family. That is "we cannot interpret
+    this request", which callers must treat as abstaining rather than as a
+    mismatch -- an uninterpretable request is not evidence the stop is wrong.
+    """
+    if not value:
+        return None
+    direct = family_of(value)
+    if direct is not None:
+        return direct
+    key = value.strip().lower()
+    if key in _PRIMARY_TYPE_FAMILIES:
+        return key
+    return family_of_types([key])
+
+
 def family_of_types(types: list[str] | None) -> str | None:
     """Reverse lookup: types[] array values -> family name.
 

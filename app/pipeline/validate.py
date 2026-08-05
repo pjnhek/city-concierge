@@ -33,7 +33,7 @@ from pydantic import BaseModel, Field
 
 from app.db import get_conn
 from app.geo import haversine_m
-from app.pipeline.filters import _PRIMARY_TYPE_FAMILIES, family_of
+from app.pipeline.filters import _PRIMARY_TYPE_FAMILIES, family_for_request, family_of
 from app.pipeline.models import Candidate, Itinerary, PlanSpec, Stop, Violation
 
 _log = logging.getLogger(__name__)
@@ -90,8 +90,13 @@ def category_matches(requested_type: str, stop_primary_type: str | None) -> bool
     `category_mismatched_slots` (the runtime guard's slot attribution) apply
     one rule rather than two copies of it. `primary_type=None` on a stop is a
     strict mismatch: we cannot measure it, but we also cannot pass it.
+
+    The two sides resolve differently on purpose. The stop's `primary_type`
+    came out of the database column, so `family_of` is right for it. The
+    requested type came from the parser, which may spell it "Cocktail Bar",
+    "bar" or "wine_bar", so it goes through `family_for_request`.
     """
-    want = family_of(requested_type)
+    want = family_for_request(requested_type)
     got = family_of(stop_primary_type)
     return want is not None and got is not None and want == got
 
@@ -529,11 +534,31 @@ def category_mismatched_slots(itinerary: Itinerary, *, strict: bool = False) -> 
     if not requested:
         return []
     rule = category_matches_strict if strict else category_matches
-    return [
-        stop.slot
-        for stop in itinerary.stops
-        if 0 <= stop.slot < len(requested) and not rule(requested[stop.slot], stop.primary_type)
-    ]
+    mismatched: list[int] = []
+    for stop in itinerary.stops:
+        if not 0 <= stop.slot < len(requested):
+            continue  # slot_in_spec reports this; do not blame it twice
+        want = requested[stop.slot]
+        if not _is_interpretable(want, strict=strict):
+            # We cannot tell what was asked for, so we cannot say the stop is
+            # wrong. Abstaining is the honest reading; blaming the stop would
+            # make every unrecognised category a permanent false violation
+            # that `repair` can never clear.
+            continue
+        if not rule(want, stop.primary_type):
+            mismatched.append(stop.slot)
+    return mismatched
+
+
+def _is_interpretable(requested_type: str, *, strict: bool) -> bool:
+    """Can we turn this requested category into something checkable at all?
+
+    Strict scoring can also work from `_STRICT_TYPE_KEYWORDS`, so a cuisine
+    word like "omakase" is checkable strictly even though it names no family.
+    """
+    if strict and requested_type.lower() in _STRICT_TYPE_KEYWORDS:
+        return True
+    return family_for_request(requested_type) is not None
 
 
 def _primary_type_at(itinerary: Itinerary, slot: int) -> str | None:

@@ -20,10 +20,9 @@ from app.db import get_conn
 from app.geo import WALKING_SPEED_M_PER_MIN, walking_time_min
 from app.pipeline.embed import build_embedding, build_embeddings, vector_to_pg
 from app.pipeline.filters import (
-    _PRIMARY_TYPE_FAMILIES,
     SearchFilters,
     compile_filters,
-    family_of,
+    family_for_request,
     haversine_sql,
 )
 from app.pipeline.models import (
@@ -400,17 +399,13 @@ def _base_filters(spec: PlanSpec, slot: SlotSpec, eta: datetime) -> SearchFilter
         )
     if any(term.lower() in _VEGETARIAN_TERMS for term in slot.dietary):
         filters = filters.model_copy(update={"serves_vegetarian": True})
-    family = family_of(slot.category) or _FAMILY_BY_NAME.get(slot.category.lower())
+    # Shared with `validate.category_matches` via `family_for_request`. This
+    # used to be a private bare-name lookup here, which meant retrieval and
+    # validation disagreed about what a slot categorised "bar" had asked for.
+    family = family_for_request(slot.category)
     if family is not None:
         filters = filters.model_copy(update={"primary_type_family": family})
     return filters
-
-
-# `family_of` maps a Google primary_type ("Cocktail Bar") to a family. A slot's
-# category may instead already BE a family name ("bar"), which `family_of` does
-# not recognise, so accept both spellings rather than silently dropping the
-# category filter.
-_FAMILY_BY_NAME: dict[str, str] = {name: name for name in _PRIMARY_TYPE_FAMILIES}
 
 
 def _apply_rung(filters: SearchFilters, rung: Rung) -> SearchFilters:

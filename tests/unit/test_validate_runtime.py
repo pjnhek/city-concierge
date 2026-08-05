@@ -443,24 +443,36 @@ class TestCategoryMismatchedSlotsStrictVsFamily:
         result = validate(it, _spec(n=1), candidates)
         assert "category_compliance_strict" not in _checks(result.violations)
 
-    def test_keyword_style_request_is_invisible_to_family_level_scoring(self, db_ok):
-        # family_of() only recognizes literal Title Case primary_type strings
-        # ("Ramen Restaurant"), never the bare keyword the strict table keys
-        # on ("ramen"). So family_of("ramen") is always None, and
-        # category_matches (used by category_compliance) always reports a
-        # mismatch here even though category_compliance_strict, one line
-        # above, correctly matched the same stop. This is the surviving
-        # divergence between the two checks: it runs strict-passes/
-        # family-fails, not the reverse (see PR notes: the reverse direction
-        # is not constructible given family_of's exact-string lookup).
+    def test_a_keyword_the_family_table_cannot_read_abstains_instead_of_failing(self, db_ok):
+        # "ramen" is a strict keyword but names no family, so family scoring
+        # cannot interpret the request at all.
+        #
+        # This used to report a category_compliance violation for a stop the
+        # strict check had just matched exactly, one line above. Two checks
+        # disagreeing about the same correct stop is not a divergence worth
+        # preserving -- it is a false violation, and one `repair` can never
+        # clear because substituting any other place changes nothing about
+        # whether "ramen" names a family. The family check now abstains on a
+        # request it cannot read.
         candidates = {0: [_candidate(PID_A)]}
         it = Itinerary(
             constraints=UserConstraints(requested_primary_types=["ramen"]),
             stops=[_stop(PID_A, 0, primary_type="Ramen Restaurant")],
         )
         result = validate(it, _spec(n=1), candidates)
-        assert "category_compliance" in _checks(result.violations)
+        assert "category_compliance" not in _checks(result.violations)
         assert "category_compliance_strict" not in _checks(result.violations)
+
+    def test_the_strict_check_still_catches_a_keyword_mismatch(self, db_ok):
+        # Abstaining at the family level must not make the slot unchecked:
+        # the strict table still has an opinion about "ramen".
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["ramen"]),
+            stops=[_stop(PID_A, 0, primary_type="Ice Cream Shop")],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance_strict" in _checks(result.violations)
 
     def test_an_unmapped_full_type_falls_back_to_family_for_both_checks(self, db_ok):
         # "Sushi Restaurant" is not a key in the strict keyword table (its
@@ -621,3 +633,103 @@ class TestGeographicCoherenceVsWalkingBudget:
     # walking_budget_respected is provably satisfied too. See the PR
     # description for the full argument; no test is written for it because
     # it would never fail for a reason the app got wrong.
+
+
+class TestRequestedCategorySpellings:
+    """Regression: a bare family name was a violation on every request.
+
+    `SlotSpec.category` documents three legal spellings, and `parse` emits the
+    bare family name because that is what a model naturally produces for
+    "dinner, then drinks". Retrieval understood it; validation resolved it
+    through `family_of`, which only knows the Title Case values that come out
+    of the `primary_type` column. So a perfectly good bar in a slot
+    categorised "bar" was reported as a category violation on every single
+    request, and `repair` was sent after a mismatch that never happened.
+
+    It hid for so long because the two sides had separate lookups and every
+    existing test used the Title Case spelling.
+    """
+
+    @pytest.mark.parametrize(
+        ("requested", "primary_type"),
+        [
+            ("bar", "Cocktail Bar"),
+            ("restaurant", "Italian Restaurant"),
+            ("cafe", "Coffee Shop"),
+            ("dessert", "Ice Cream Shop"),
+            ("Cocktail Bar", "Cocktail Bar"),
+            ("wine_bar", "Wine Bar"),
+        ],
+    )
+    def test_every_legal_spelling_of_a_matching_category_is_clean(
+        self, db_ok, requested, primary_type
+    ):
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=[requested]),
+            stops=[_stop(PID_A, 0, primary_type=primary_type)],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance" not in _checks(result.violations)
+
+    def test_a_genuine_mismatch_is_still_caught_in_the_bare_spelling(self, db_ok):
+        # The fix must not turn the check off; it only stops it misfiring.
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["dessert"]),
+            stops=[_stop(PID_A, 0, primary_type="Cocktail Bar")],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance" in _checks(result.violations)
+
+    def test_an_uninterpretable_category_abstains_rather_than_blaming_the_stop(self, db_ok):
+        # "brunch spot" names no family and no strict keyword. We cannot tell
+        # what was asked for, so we cannot claim the stop is wrong -- and a
+        # permanent false violation is one `repair` could never clear.
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["brunch spot"]),
+            stops=[_stop(PID_A, 0, primary_type="Italian Restaurant")],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance" not in _checks(result.violations)
+        assert "category_compliance_strict" not in _checks(result.violations)
+
+    def test_a_cuisine_keyword_is_still_checked_strictly(self, db_ok):
+        # "omakase" names no family, so family scoring abstains, but the
+        # strict keyword table can check it and must keep doing so.
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["omakase"]),
+            stops=[_stop(PID_A, 0, primary_type="Cocktail Bar")],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance_strict" in _checks(result.violations)
+
+
+def test_retrieval_and_validation_agree_on_what_a_category_means():
+    """The two sides must resolve a requested category identically.
+
+    They disagreed before, silently, and the only symptom was a violation on
+    every request. Comparing the resolvers directly is what stops the two from
+    drifting apart again the next time one of them grows a special case.
+    """
+    from app.pipeline.filters import family_for_request
+    from app.pipeline.retrieve import _base_filters
+
+    for category, expected in [
+        ("bar", "bar"),
+        ("restaurant", "restaurant"),
+        ("dessert", "dessert"),
+        ("cafe", "cafe"),
+        ("Cocktail Bar", "bar"),
+        ("brunch spot", None),
+    ]:
+        spec = PlanSpec(
+            start_time=NOW,
+            constraints=UserConstraints(),
+            slots=[SlotSpec(index=0, category=category, query_text="x")],
+        )
+        retrieval_family = _base_filters(spec, spec.slots[0], NOW).primary_type_family
+        assert retrieval_family == expected
+        assert family_for_request(category) == expected
