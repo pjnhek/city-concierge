@@ -18,11 +18,34 @@ from datetime import datetime
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # The concierge is San Francisco-only; a naive open_at unambiguously means
 # SF local time.
 _CITY_TZ = ZoneInfo("America/Los_Angeles")
+
+EARTH_RADIUS_M = 6_371_000
+
+
+def haversine_sql(lat: str, lng: str, ref_lat: str, ref_lng: str) -> str:
+    """Great-circle distance in metres, as a SQL expression.
+
+    Single-sourced because two call sites need the same arithmetic against
+    different operands: `retrieve.nearby` measures a candidate against an
+    anchor row from a CTE, while `compile_filters` measures it against a
+    literal centre passed as parameters. A second hand-written copy is how the
+    two would quietly disagree about what "within 1 km" means.
+
+    Every argument is interpolated into SQL, so callers must pass column names
+    or placeholders they control -- never user input.
+    """
+    return (
+        f"{EARTH_RADIUS_M} * 2 * ASIN(SQRT("
+        f"POWER(SIN(RADIANS({lat} - {ref_lat}) / 2), 2) + "
+        f"COS(RADIANS({ref_lat})) * COS(RADIANS({lat})) * "
+        f"POWER(SIN(RADIANS({lng} - {ref_lng}) / 2), 2)"
+        f"))"
+    )
 
 
 class SearchFilters(BaseModel):
@@ -103,6 +126,27 @@ class SearchFilters(BaseModel):
         default=None,
         description="One of 'google_places', 'editorial'. None = any.",
     )
+
+    # The relaxation ladder's radius rung. All three are set together or none
+    # is: a centre without a radius (or the reverse) is a caller bug that
+    # would otherwise compile to no filter at all and silently search the
+    # whole city while the caller believed it had constrained the ring.
+    center_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    center_lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    radius_m: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _radius_is_all_or_nothing(self) -> SearchFilters:
+        supplied = [
+            self.center_lat is not None,
+            self.center_lng is not None,
+            self.radius_m is not None,
+        ]
+        if any(supplied) and not all(supplied):
+            raise ValueError(
+                "center_lat, center_lng and radius_m must be set together (or all omitted)"
+            )
+        return self
 
     serves_cocktails: bool | None = None
     serves_beer: bool | None = None
@@ -441,6 +485,16 @@ def compile_filters(f: SearchFilters) -> tuple[str, list]:
     if f.open_at is not None:
         clauses.append("place_is_open(regular_opening_hours, %s)")
         params.append(f.open_at)
+
+    if f.radius_m is not None:
+        # A row with no coordinates yields NULL here and is filtered out,
+        # which is the honest answer: we cannot confirm it is within the ring.
+        distance = haversine_sql("latitude", "longitude", "%s", "%s")
+        clauses.append(f"{distance} <= %s")
+        # Order matters and is not obvious: the expression references the
+        # reference latitude twice (once in the delta, once in the COS term)
+        # before it reaches the longitude.
+        params.extend([f.center_lat, f.center_lat, f.center_lng, f.radius_m])
 
     if not clauses:
         return "", []
