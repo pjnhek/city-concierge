@@ -38,8 +38,18 @@ billing. Sizing must be deliberate. Pre-existing: `poc-scraper-mcp` (`VM.Standar
 Everything else is provisioned and waiting; the only missing step is the instance itself.
 Run `scripts/oci_launch_retry.sh` (add `--allow-fallback` to accept 1 OCPU / 6 GB after ~2h,
 which is still ample for a ~350 MB database). The OCI session token expires after about an
-hour, so the script stops and tells you to re-run `oci session authenticate`; switch the
-profile to API-key auth if you want a genuinely unattended multi-day retry.
+hour, so an unattended retry needs API-key auth instead.
+
+**API-key auth is now set up** (2026-08-05): profile `[APIKEY]` in `~/.oci/config`, key at
+`~/.oci/keys/city_concierge_api.pem`, fingerprint `d7:df:76:...`. It does not expire. The
+retry script defaults to it. Run detached so it outlives any terminal or Claude session:
+
+```bash
+nohup ./scripts/oci_launch_retry.sh --allow-fallback > /tmp/a1-launch.log 2>&1 &
+tail -f /tmp/a1-launch.log
+```
+
+Note: a freshly uploaded API key takes ~1 minute to propagate before it authenticates.
 
 ## Decisions log
 

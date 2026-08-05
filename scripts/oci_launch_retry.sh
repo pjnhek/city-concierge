@@ -8,15 +8,19 @@
 #   ./scripts/oci_launch_retry.sh                # preferred shape only
 #   ./scripts/oci_launch_retry.sh --allow-fallback   # accept 1 OCPU / 6 GB after 2h
 #
-# Auth caveat: the OCI CLI session token expires (~1h) and this script cannot
-# renew it unattended past its max lifetime. If it exits with an auth error,
-# run `oci session authenticate --region us-sanjose-1 --profile-name DEFAULT`
-# and start it again. For a genuinely unattended multi-day retry, switch the
-# profile to API-key auth instead of session-token auth.
+# Run it detached so it outlives your terminal (and any Claude session):
+#   nohup ./scripts/oci_launch_retry.sh --allow-fallback > /tmp/a1-launch.log 2>&1 &
+#   tail -f /tmp/a1-launch.log
+#
+# Auth: uses the APIKEY profile in ~/.oci/config, which is API-key based and does
+# NOT expire. The DEFAULT profile is browser-session based and dies after ~1h,
+# which is useless for a multi-day capacity wait.
 
 set -uo pipefail
 
-export OCI_CLI_AUTH=security_token
+export OCI_CLI_PROFILE=${OCI_CLI_PROFILE:-APIKEY}
+export OCI_CLI_AUTH=${OCI_CLI_AUTH:-api_key}
+export SUPPRESS_LABEL_WARNING=True
 
 COMPARTMENT="ocid1.compartment.oc1..aaaaaaaaqlal5iati3yzpmmoxritqchxzzjbzlng6ct33reysox4xfvt366q"
 SUBNET="ocid1.subnet.oc1.us-sanjose-1.aaaaaaaan237zepvopttqhirt3mkn5e7oplx36k3jvnqs3jfo5mn4trqodda"
@@ -75,7 +79,7 @@ while true; do
   elif printf '%s' "$out" | grep -q 'QuotaExceeded'; then
     reason="quota exceeded (check the quota policy)"
   elif printf '%s' "$out" | grep -qi 'expired\|NotAuthenticated'; then
-    log "attempt $attempt: SESSION EXPIRED — re-run 'oci session authenticate' then restart this script"
+    log "attempt $attempt: AUTH FAILED — check the APIKEY profile in ~/.oci/config"
     exit 1
   else
     reason=$(printf '%s' "$out" | grep -oE '"message": "[^"]*"' | head -1)

@@ -6,6 +6,30 @@ ported v1 modules compiling under the new layout — **no pipeline logic yet** (
 
 **Prereqs:** Phase 02 (Oracle box + DB live). The repo already exists from step 0.
 
+## Running this phase before phase 02 (added 2026-08-05)
+
+Phase 02 is blocked on Oracle A1 "Out of host capacity", which is outside our control and
+may clear in minutes or days. Most of this phase does not actually need a live database, so
+it can run first. Split it:
+
+| Task | Needs a live DB? | Run now? |
+|---|---|---|
+| 1. Scaffold tree, `pyproject.toml`, ruff, `.env.example` | no | **yes** |
+| 2. Port `config.py` + `db.py` + `resolve_database_url` unit test | no | **yes** |
+| 3. Baseline alembic migration + `one_time_db_cleanup.sql` + `stamp head` | **yes** | defer |
+| 4. Port modules (embed, filters, retrieve, validate, services) + unit tests | no | **yes** |
+| 5. `app/main.py` `/health` hitting `SELECT 1` | **yes** for the smoke test | write it, defer the test |
+| 6. Update `PROGRESS.md`, push, open PR | no | **yes**, scoped to what landed |
+
+**Write task 3's migration and task 5's endpoint anyway** — just don't claim their
+verification passed. Mark them explicitly unverified in the PR and in `PROGRESS.md`, and
+finish them in a short phase 03b once the box is up. Do not stub, mock, or fake a database
+connection to make a verification step go green; an honest "deferred" beats a green check
+that proves nothing.
+
+The Verification block below is the **full-phase** gate. When running split, run only the
+first three commands (ruff, mypy, pytest, and the langchain/mlflow grep) and say so.
+
 ## Target tree
 
 ```
