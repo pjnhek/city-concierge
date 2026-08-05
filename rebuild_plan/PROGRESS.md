@@ -117,6 +117,22 @@ don't re-litigate. Keep it to one line per decision.
   surface in the response caveats. Gated by `relaxation_reported = 1.0` (no silent
   relaxation) and `relaxation_restraint >= 0.9` (the ladder must not mask weak retrieval).
 
+- 2026-08-05 (phase 04, task 1): **models.py collision resolved by splitting composer output
+  from pipeline state**, not by picking one of the two `Stop` shapes. The phase-04 spec's
+  `Stop{slot, place_id, arrival_time, rationale}` is really the *composer's output schema*, so
+  it lands as `ComposedStop{slot, place_id, rationale}` (+ `ComposedItinerary`), and phase 03's
+  14-field `Stop` stays as the hydrated pipeline type. Rationale: the composer must not be asked
+  for lat/lng/rating/booking_url, which the server already holds authoritatively — inviting the
+  model to emit them is the same class of mistake as letting it invent a place_id.
+  `Stop` gains `slot: int` (**required**, same argument as `source`: `repair` substitutes from
+  ITS slot's candidate list, and a dropped slot makes position != slot). `Itinerary` gains
+  `narrative`. The `Itinerary.model_fields` guard was widened to exactly
+  `{constraints, stops, narrative}` deliberately, with a comment that it may only ever widen for
+  another *output* field, never for a counter, message list, revision hint or step budget.
+  `PlanSpec` **holds** a `UserConstraints` instead of restating neighborhood / num_stops /
+  walking budget, and walking budget stays in **meters**, not the spec's minutes, so there is
+  one unit in the system and one source of truth for the fields validate.py reads.
+
 - 2026-08-05 (phase 03b): **Postgres was un-blocked from the Oracle box.** Phase 02 blocks the
   A1 *instance*; it never blocked Postgres itself. The database now runs locally in Docker from
   the same image and the same phase-01 dump (see "Local database" above). This is not a

@@ -7,6 +7,8 @@ telemetry, all of which existed to drive the tool loop. v2 has no loop, so the
 state that survives is just: what the user asked for, and what we produced.
 
 Phase 04 extends this module with the parse/compose request-response models.
+See "phase 04 additions" below for how the phase-04 spec's model names were
+reconciled with the ones phase 03 had already shipped.
 """
 
 from __future__ import annotations
@@ -119,6 +121,13 @@ class UserConstraints(BaseModel):
 
 
 class Stop(BaseModel):
+    # Which SlotSpec this stop fills. Required and deliberately not defaulted,
+    # for the same reason as `source`: `repair` substitutes a violating stop
+    # from ITS slot's candidate list, so a defaulted slot would silently pull
+    # the replacement from the wrong list. It is not always the stop's position
+    # either — the relaxation ladder can drop a slot, after which index and
+    # slot diverge.
+    slot: int
     place_id: str
     name: str
     address: str | None = None
@@ -155,6 +164,172 @@ class Itinerary(BaseModel):
 
     constraints: UserConstraints = Field(default_factory=UserConstraints)
     stops: list[Stop] = Field(default_factory=list)
+    # The composer's user-facing prose. An output of the pipeline, not state
+    # that drives another pass of it — see the guard in tests/unit/test_models.py.
+    narrative: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Phase 04 additions
+#
+# `04-pipeline-backend.md` was written before phase 03 landed, and its
+# Interfaces section names a `Stop{slot, place_id, arrival_time, rationale}`
+# and an `Itinerary{stops, narrative}` that collide with the models above.
+# Reconciled as follows (decision logged in PROGRESS.md):
+#
+#   * The 4-field Stop in the spec is really the COMPOSER'S OUTPUT SCHEMA, not
+#     a pipeline type. It is `ComposedStop` here. The composer picks a slot, a
+#     place_id and a reason; the server hydrates the rest from the candidate it
+#     already holds. Asking the LLM for lat/lng/rating/booking_url would invite
+#     it to invent values we hold authoritatively — the same class of mistake
+#     as letting it invent a place_id.
+#   * The hydrated `Stop` above keeps its 14 fields and gains `slot`.
+#     `Itinerary` keeps `constraints` and gains `narrative`.
+#   * The spec's `PlanSpec{neighborhood, num_stops, walking_budget_min, ...}`
+#     would duplicate four fields that already live on `UserConstraints`, which
+#     is what every check in validate.py reads. `PlanSpec` therefore HOLDS a
+#     `UserConstraints` rather than restating it. Walking budget stays in
+#     METERS (`UserConstraints.walking_budget_m`) rather than the spec's
+#     minutes, so there is one unit in the system; the parse prompt converts at
+#     the boundary.
+# ---------------------------------------------------------------------------
+
+
+class SlotSpec(BaseModel):
+    """One position in the itinerary, as parsed from the user's message."""
+
+    index: int = Field(ge=0, description="0-based position in the itinerary.")
+    category: str = Field(
+        description="Google primary_type or a family name: restaurant, bar, cafe, dessert, ..."
+    )
+    query_text: str = Field(description="What to embed, e.g. 'omakase sushi dinner'.")
+    price_max: int | None = Field(
+        default=None,
+        ge=0,
+        le=4,
+        description="Max price on the 0..4 price_level_rank scale. None means unconstrained.",
+    )
+    keep_place_id: str | None = Field(
+        default=None,
+        description=(
+            "Refinement turns: pin this slot to a place the user already has "
+            "and did not ask to change. None means the slot is open."
+        ),
+    )
+    dietary: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Explicit dietary requirements (vegan, halal, gluten-free). The "
+            "relaxation ladder NEVER relaxes these — an approximate answer "
+            "here is not a weaker match, it is an actively wrong one."
+        ),
+    )
+
+    @field_validator("keep_place_id")
+    @classmethod
+    def _validate_keep_place_id(cls, value: str | None) -> str | None:
+        # Reaches both a prompt and a candidate lookup: same surface as
+        # Stop.place_id, so the same format gate applies.
+        return None if value is None else validate_place_id_format(value)
+
+
+class PlanSpec(BaseModel):
+    """LLM call #1's output: what the user asked for, structurally."""
+
+    start_time: datetime = Field(
+        description=(
+            "Absolute arrival time for slot 0. Resolved server-side from the "
+            "injected 'now' so the model never has to guess a date."
+        )
+    )
+    constraints: UserConstraints
+    slots: list[SlotSpec] = Field(default_factory=list)
+
+
+class Candidate(BaseModel):
+    """One retrieved place, projected for the composer and for validation.
+
+    Distinct from `retrieve.PlaceHit`, which is the raw database row:
+    `price_level` here is the 0..4 rank rather than Google's enum string, and
+    `open_at_target` / `walk_min_from_prev` are computed per slot. Carries
+    every field `Stop` needs, so hydration copies rather than invents.
+    """
+
+    place_id: str
+    name: str
+    primary_type: str | None = None
+    address: str | None = None
+    rating: float | None = None
+    price_level: int | None = None  # 0..4 rank, via price_level_to_rank
+    lat: float | None = None
+    lng: float | None = None
+    # Required for the same reason as Stop.source: a default here would be
+    # laundered straight through hydration into a Stop.
+    source: str
+    open_at_target: bool = Field(
+        description="Precomputed via place_is_open at this slot's estimated arrival."
+    )
+    walk_min_from_prev: float | None = Field(
+        default=None,
+        description="Haversine estimate. Real routing happens in retime.",
+    )
+    summary: str | None = None
+
+    @field_validator("place_id")
+    @classmethod
+    def _validate_place_id(cls, value: str) -> str:
+        return validate_place_id_format(value)
+
+
+class Violation(BaseModel):
+    check: str
+    slot: int | None = Field(
+        default=None,
+        description="None for itinerary-wide checks (stop count, walking budget).",
+    )
+    detail: str
+
+
+# The ladder's four rungs, in order. A Literal rather than a bare str so a
+# typo'd step — or a step someone invents for a constraint that must never be
+# relaxed (dietary, opening hours) — fails validation instead of reaching a user.
+RelaxationStep = Literal["radius", "specificity", "price", "slot_dropped"]
+
+
+class Relaxation(BaseModel):
+    slot: int
+    step: RelaxationStep
+    detail: str = Field(description="User-facing, e.g. 'widened beyond the Mission to ~1.2km'.")
+
+
+class RetrievalResult(BaseModel):
+    candidates: dict[int, list[Candidate]] = Field(default_factory=dict)
+    relaxations: list[Relaxation] = Field(
+        default_factory=list, description="Empty on a clean retrieval."
+    )
+    unfilled_slots: list[int] = Field(
+        default_factory=list, description="Slots with no viable candidate even fully relaxed."
+    )
+
+
+class ComposedStop(BaseModel):
+    """What the composer is allowed to emit per stop. Deliberately minimal."""
+
+    slot: int
+    place_id: str
+    rationale: str
+
+    @field_validator("place_id")
+    @classmethod
+    def _validate_place_id(cls, value: str) -> str:
+        return validate_place_id_format(value)
+
+
+class ComposedItinerary(BaseModel):
+    """LLM call #2's output schema."""
+
+    stops: list[ComposedStop] = Field(default_factory=list)
+    narrative: str = ""
 
 
 class PlaceCard(BaseModel):

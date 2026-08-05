@@ -81,6 +81,7 @@ def _stop(
     name: str | None = None,
     rationale: str = "",
     primary_type: str | None = None,
+    slot: int = 0,
 ) -> Stop:
     return Stop(
         place_id=place_id,
@@ -91,6 +92,7 @@ def _stop(
         latitude=lat,
         longitude=lng,
         primary_type=primary_type,
+        slot=slot,
     )
 
 
