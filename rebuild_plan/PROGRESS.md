@@ -72,7 +72,7 @@ Non-DB verification that DID pass, in full (2026-08-05):
 ```
 uv run ruff check .        All checks passed!
 uv run mypy app/           Success: no issues found in 15 source files
-uv run pytest tests/       240 passed, 2 skipped
+uv run pytest tests/       245 passed, 2 skipped
 grep -rE "langchain|langgraph|mlflow" app/ scripts/ pyproject.toml    (no matches)
 ```
 
@@ -193,6 +193,13 @@ don't re-litigate. Keep it to one line per decision.
   decoration and phase 04 would have to invent the loader. `app/db_pool.py` was merged into
   `app/db.py` (the v1 split existed to isolate FastAPI wiring; v2 has one dependency
   function). There is deliberately no module-level `settings` singleton in v2.
+- 2026-08-05 (phase 03): `.env.example` claimed to document every variable the app reads and
+  did not: eight were missing (`EMBEDDING_MODEL`, `EMBEDDING_TABLE`, `RETRIEVER_K`,
+  `LLM_TEMPERATURE`, the two `DB_POOL_*`, `API_TITLE`, `API_VERSION`). `EMBEDDING_MODEL`
+  matters most, because `scripts/embed_places.py` now reads it instead of v1's separate
+  `PLACES_EMBED_MODEL` so there is one source of truth for the embedding model.
+  `tests/unit/test_env_example.py` now fails the build on drift in either direction: a
+  setting nothing documents, or a documented setting nothing reads.
 - 2026-08-05 (phase 03): `chain_arrival_times` now raises `ValueError` on too few leg
   durations where v1 raised `IndexError` from an out-of-range index. Retiming with a short
   leg list is a caller bug and should say so.
