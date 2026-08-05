@@ -7,9 +7,9 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 |---|---|---|---|
 | 00 Oracle signup + A1 capacity | ⏸ blocked: **Out of host capacity** | compartment/VCN/subnet/security-list/quotas all done; only the A1 launch is blocked. Retry with `scripts/oci_launch_retry.sh` | 2026-08-05 |
 | 01 Data rescue | ✅ done | dump verified, 2 locations. Source DB **1163 MB** (size the Oracle volume from this) | 2026-08-05 |
-| 02 Oracle box + DB + backups | ⏸ blocked: waiting on 00 (A1 capacity) | | |
-| 03 Repo scaffold | ▶ split-run merged (**PR #1**, `0ab32d5`): tasks 1, 2, 4, 6 done; **3 and 5 written but UNVERIFIED** | no DB exists, so the alembic stamp and the `/health` smoke test have never run. Closes out in 03b. See "Phase 03 deferred items" below | 2026-08-05 |
-| 04 Pipeline backend | ☐ not started | | |
+| 02 Oracle box + DB + backups | ⏸ blocked: waiting on 00 (A1 capacity) | the *box* is blocked; **Postgres is not** — a local `pgvector:pg18` restore now exists (see "Local database" below) | 2026-08-05 |
+| 03 Repo scaffold | ✅ done (**PR #1**, `0ab32d5`) + 03b closed out | all 6 tasks verified. 03b ran the cleanup SQL, `stamp head`, the e2e pair and `/health` against a real restored DB, and proved the two schema paths converge | 2026-08-05 |
+| 04 Pipeline backend | ▶ in progress (`phase-04-pipeline`) | | 2026-08-05 |
 | 05 Evals | ☐ not started | | |
 | 06 Frontend | ☐ not started | | |
 | 07 Deploy + CI + Terraform | ☐ not started | | |
@@ -51,33 +51,56 @@ tail -f /tmp/a1-launch.log
 
 Note: a freshly uploaded API key takes ~1 minute to propagate before it authenticates.
 
-## Phase 03 deferred items (nothing here has touched a database)
+## Local database (the phase-02 workaround, 2026-08-05)
 
-Phase 03 ran split per the table at the top of `03-new-repo-scaffold.md`. Three artifacts
-exist, compile, and have been read-reviewed, but **none of them has been executed against
-Postgres**, because phase 02 is blocked. Do not read the green test suite as covering them.
+Phase 02 is blocked on Oracle A1 host capacity. That blocks the **box**, not Postgres. The
+real database now runs locally in Docker: same image, same phase-01 dump, same corpus, same
+commands the Oracle box will use. **This is not a mock.** Every DB-touching verification from
+here on runs against 5,855 real places with their real embeddings.
 
-| Artifact | State | What still has to happen |
+```bash
+docker run -d --name cc-pg -e POSTGRES_USER=cc -e POSTGRES_PASSWORD=localdev \
+  -e POSTGRES_DB=city_concierge -p 127.0.0.1:5435:5432 \
+  -v cc-pgdata:/var/lib/postgresql pgvector/pgvector:pg18
+docker exec -i cc-pg psql -U cc -d city_concierge -c 'CREATE EXTENSION IF NOT EXISTS vector;'
+docker exec -i cc-pg psql -U cc -d city_concierge -c 'CREATE EXTENSION IF NOT EXISTS "uuid-ossp";'
+docker cp ~/db_backups/city_concierge/city_concierge_2026-08-05.dump cc-pg:/tmp/cc.dump
+# pg_restore has no --exclude-table; filter place_relations out via the TOC list:
+docker exec cc-pg bash -c "pg_restore -l /tmp/cc.dump | grep -v place_relations > /tmp/toc.keep.list"
+docker exec cc-pg bash -c "pg_restore -U cc -d city_concierge --no-owner --no-privileges \
+  -L /tmp/toc.keep.list /tmp/cc.dump"
+```
+
+`DATABASE_URL=postgresql://cc:localdev@127.0.0.1:5435/city_concierge`
+
+Restored row counts match `source_row_counts_2026-08-05.txt` exactly: `places_raw` 5855,
+`place_embeddings` 5855, `place_documents` 5855, `place_query_hits` 102032, `user_query_log` 0
+(legitimately empty — never populated in v1; a zero is a correct restore). PG **18.4**, pgvector
+**0.8.6**, matching the source server.
+
+What is still genuinely deferred to the Oracle box: nightly backups to Object Storage, Caddy/TLS,
+the deploy path, and any latency number that depends on A1 hardware rather than this laptop.
+
+## Phase 03 deferred items — ✅ ALL CLOSED 2026-08-05 (03b)
+
+| Artifact | State | Evidence |
 |---|---|---|
-| `alembic/versions/..._a1f4c9d20e11_baseline_slimmed_schema.py` | written, never applied | `alembic upgrade head` on a fresh DB, or `stamp head` on the restored box |
-| `scripts/one_time_db_cleanup.sql` | written, never run | run it on the box, then its trailing sanity-check block |
-| `app/main.py:/health` + `tests/e2e/test_health.py` | written, test **skipped** | `DATABASE_URL=... uv run pytest tests/e2e` must turn 2 skips into 2 passes |
+| `alembic/versions/..._a1f4c9d20e11_baseline_slimmed_schema.py` | ✅ applied both ways | `upgrade head` into a fresh scratch DB **and** `stamp head` on the restored one; both report `a1f4c9d20e11 (head)` |
+| `scripts/one_time_db_cleanup.sql` | ✅ run clean, defect found and fixed | every statement succeeded; full sanity block holds |
+| `app/main.py:/health` + `tests/e2e/test_health.py` | ✅ 2 passed (was 2 skipped) | plus `curl /health` -> `{"status":"ok","db":"ok"}` |
 
-The e2e test is deliberately **not** mocked. A monkeypatched `get_conn` would have made this
-check green while proving nothing about the connection string, the pool, or the Postgres on
-the other end. It skips instead, loudly, and `pytest -v` names it as skipped.
+The e2e test is still deliberately **not** mocked — it skips loudly wherever no `DATABASE_URL`
+is set. It passes now because there is a real Postgres behind it.
 
-Non-DB verification that DID pass, in full (2026-08-05):
+Full verification (2026-08-05, all four commands, none skipped):
 
 ```
 uv run ruff check .        All checks passed!
 uv run mypy app/           Success: no issues found in 15 source files
-uv run pytest tests/       248 passed, 2 skipped
+uv run pytest tests/       248 passed, 2 passed (e2e, was skipped)
 grep -rE "langchain|langgraph|mlflow" app/ scripts/ pyproject.toml    (no matches)
+uvicorn + curl /health     {"status":"ok","db":"ok"}   HTTP 200
 ```
-
-The fourth verification command (`uvicorn` + `curl /health`) was **not run**. The 03b
-checklist at the bottom of the phase file is the exact list of what closes this out.
 
 ## Decisions log
 
@@ -93,6 +116,34 @@ don't re-litigate. Keep it to one line per decision.
   hours, business status, and dietary constraints are NEVER relaxed; every relaxation must
   surface in the response caveats. Gated by `relaxation_reported = 1.0` (no silent
   relaxation) and `relaxation_restraint >= 0.9` (the ladder must not mask weak retrieval).
+
+- 2026-08-05 (phase 03b): **Postgres was un-blocked from the Oracle box.** Phase 02 blocks the
+  A1 *instance*; it never blocked Postgres itself. The database now runs locally in Docker from
+  the same image and the same phase-01 dump (see "Local database" above). This is not a
+  workaround-by-mocking: it is the same Postgres 18.4 + pgvector 0.8.6 with all 5,855 places and
+  their real embeddings, so retrieval quality in phase 04 is measured against the real corpus.
+  The Oracle box remains required for deploy, TLS and backups, not for correctness work.
+
+- 2026-08-05 (phase 03b): **Two commands the plan documented do not work as written**, both
+  found by running them rather than reading them. (a) The PG18 Docker image refuses a volume
+  mounted at `/var/lib/postgresql/data` and exits 1 — PG18 stores data in a major-version
+  subdirectory, so the mount must be `/var/lib/postgresql`. Phase 02's compose file must use the
+  new path or the box will not start. (b) `pg_restore` has **no** `--exclude-table` flag; only
+  `pg_dump` does. Excluding `place_relations` needs a TOC list (`pg_restore -l` -> `grep -v` ->
+  `pg_restore -L`), which is also more auditable — it showed all 8 excluded entries up front.
+
+- 2026-08-05 (phase 03b): **The two schema paths did not converge, and now do.** Nobody had
+  ever diffed `alembic upgrade head` on a fresh DB against `one_time_db_cleanup.sql` on the
+  restored one. They differed: Postgres 17+ records `NOT NULL` constraints in `pg_constraint`
+  under real names, and `ALTER TABLE ... RENAME TO` does not follow them, so five constraints
+  stayed `place_embeddings_v2_*_not_null` on the restored path. Exactly the divergence the
+  cleanup script's own header warned about, and invisible to the read-review and to the codex
+  review that both checked this file. Fixed with five `RENAME CONSTRAINT` statements, re-run
+  from a clean restore, and the schema diff is now empty. Residual, deliberate: v1's inline
+  *comments* inside `place_is_open` survive on the restored path, because the alternative is a
+  second copy of 70 lines of PL/pgSQL. Executable source is md5-identical; the trailing sanity
+  block carries the query that proves it. **Lesson worth keeping: "two experts read it and
+  agreed" did not catch a defect that one `diff` did.**
 
 - 2026-07-15: Plan authored from the v1 codebase review (3 explorer reports). DB target: Neon.
 - 2026-08-05: Infra retargeted from Neon + Render + Vercel to a single Oracle Cloud Always
