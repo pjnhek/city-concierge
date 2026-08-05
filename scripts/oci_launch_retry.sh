@@ -12,14 +12,20 @@
 #   nohup ./scripts/oci_launch_retry.sh --allow-fallback > /tmp/a1-launch.log 2>&1 &
 #   tail -f /tmp/a1-launch.log
 #
-# Auth: uses the APIKEY profile in ~/.oci/config, which is API-key based and does
-# NOT expire. The DEFAULT profile is browser-session based and dies after ~1h,
-# which is useless for a multi-day capacity wait.
+# Auth: uses the DEFAULT (browser session token) profile and calls `oci session
+# refresh` every ~20 min to extend it. A session created by `oci session
+# authenticate` can typically be refreshed for up to 24h, after which you must
+# re-run `oci session authenticate --region us-sanjose-1 --profile-name DEFAULT`.
+#
+# Known unresolved: the [APIKEY] profile in ~/.oci/config authenticates GET
+# requests fine but returns 401 NotAuthenticated on the instance-launch POST,
+# so API-key auth is NOT usable here despite being the obvious choice for an
+# unattended loop. Not diagnosed. If you fix it, flip the two exports below.
 
 set -uo pipefail
 
-export OCI_CLI_PROFILE=${OCI_CLI_PROFILE:-APIKEY}
-export OCI_CLI_AUTH=${OCI_CLI_AUTH:-api_key}
+export OCI_CLI_PROFILE=${OCI_CLI_PROFILE:-DEFAULT}
+export OCI_CLI_AUTH=${OCI_CLI_AUTH:-security_token}
 export SUPPRESS_LABEL_WARNING=True
 
 COMPARTMENT="ocid1.compartment.oc1..aaaaaaaaqlal5iati3yzpmmoxritqchxzzjbzlng6ct33reysox4xfvt366q"
@@ -38,17 +44,37 @@ FALLBACK_AFTER=$((2 * 3600 / INTERVAL))   # ~2 hours of attempts
 log() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1"; }
 
 # Idempotence: never launch a second box.
-existing=$(oci compute instance list --compartment-id "$COMPARTMENT" --all \
+#
+# Must fail CLOSED. An earlier version tested "output is non-empty", which a CLI
+# error message (e.g. an expired session token printing a re-auth prompt on
+# stdout) satisfied — so the script reported "already exists" and exited without
+# ever attempting a launch. Require an actual instance OCID, and treat a failed
+# list call as fatal rather than as "nothing exists" or "something exists".
+if ! existing=$(oci compute instance list --compartment-id "$COMPARTMENT" --all \
   --query "data[?\"display-name\"=='$NAME' && \"lifecycle-state\"!='TERMINATED'].id" \
-  --raw-output 2>/dev/null)
-if [ -n "$existing" ] && [ "$existing" != "[]" ]; then
+  --raw-output </dev/null 2>&1); then
+  log "cannot list instances — auth or connectivity problem, refusing to guess:"
+  printf '%s\n' "$existing" | head -3
+  exit 1
+fi
+if printf '%s' "$existing" | grep -q 'ocid1\.instance'; then
   log "instance '$NAME' already exists — nothing to do"
   exit 0
 fi
 
+REFRESH_EVERY=$((20 * 60 / INTERVAL))   # refresh the session token every ~20 min
+
 attempt=0
 while true; do
   attempt=$((attempt + 1))
+
+  if [ "$OCI_CLI_AUTH" = "security_token" ] && [ $((attempt % REFRESH_EVERY)) -eq 0 ]; then
+    if oci session refresh --profile "$OCI_CLI_PROFILE" >/dev/null 2>&1; then
+      log "session token refreshed"
+    else
+      log "session refresh failed — re-run 'oci session authenticate --region us-sanjose-1 --profile-name DEFAULT'"
+    fi
+  fi
 
   if $ALLOW_FALLBACK && [ "$attempt" -gt "$FALLBACK_AFTER" ]; then
     OCPUS=1; MEM=6
