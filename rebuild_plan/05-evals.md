@@ -30,10 +30,20 @@ evals/
 
 - [ ] **1. Retrieval evals** (deterministic, free after embeddings): for each golden case,
   call `retrieve_candidates` and score **hit@5 / recall@k** against expected ids. This is
-  where v1's populated-metric work carries over conceptually. Build
-  `retrieval_golden.yaml` by mining v1's `user_query_log` (now on the Oracle box) for the ~30 most
-  common demand patterns + hand-verify expected ids with SQL.
+  where v1's populated-metric work carries over conceptually.
   Gate: `hit@5 >= 0.8` on the golden set.
+
+  **Golden-set source — corrected 2026-08-05.** The original plan said to mine
+  `user_query_log` for the ~30 most common real demand patterns. **That table is empty**
+  (`count(*) = 0`, 24 kB, verified during phase 01) — it was never populated in v1, so
+  there is no observed query distribution to inherit. Build the golden set instead from:
+  1. the v1 eval scenarios (`configs/eval_matrix*.yaml` in the v1 repo) as the seed, and
+  2. coverage of the real `places_raw` distribution — sample across neighborhood, cuisine,
+     and price band so the set exercises the corpus rather than one dense pocket of it.
+
+  Hand-verify expected ids with SQL either way. **Say plainly in the eval writeup that these
+  queries are authored, not observed** — an authored golden set is legitimate, silently
+  presenting it as real user demand is not.
 
 - [ ] **2. Compose evals** (1 LLM call/case ≈ $0.01 total): frozen candidates in →
   `compose_itinerary` → run `validate()` on the result. Scores = per-check pass rates +

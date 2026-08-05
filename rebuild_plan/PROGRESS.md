@@ -5,8 +5,8 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 
 | Phase | Status | Note | Date |
 |---|---|---|---|
-| 00 Oracle signup + A1 capacity | ☐ not started | run in parallel with 01; region is permanent | |
-| 01 Data rescue | ☐ not started | | |
+| 00 Oracle signup + A1 capacity | ▶ in progress | account + network + quotas done; instance launch retrying (quota cache) | 2026-08-05 |
+| 01 Data rescue | ✅ done | dump verified, 2 locations. Source DB **1163 MB** (size the Oracle volume from this) | 2026-08-05 |
 | 02 Oracle box + DB + backups | ☐ not started | | |
 | 03 Repo scaffold | ☐ not started | | |
 | 04 Pipeline backend | ☐ not started | | |
@@ -15,6 +15,23 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 | 07 Deploy + CI + Terraform | ☐ not started | | |
 
 Statuses: `☐ not started` · `▶ in progress` · `✅ done (PR #N / commit)` · `⏸ blocked: <why>`
+
+## Oracle infrastructure (region `us-sanjose-1`, single AD `xWHq:US-SANJOSE-1-AD-1`)
+
+Tenancy `pjnhek` is **Pay As You Go, not pure Always Free** — service limits are PAYG-sized
+(41 A1 cores, 30 TB block storage available), so nothing stops an over-provision from
+billing. Sizing must be deliberate. Pre-existing: `poc-scraper-mcp` (`VM.Standard.E2.1.Micro`,
+47 GB boot, root compartment, `poc-scraper-vcn` 10.0.0.0/16) — consumes **zero** A1 capacity.
+
+| Resource | Value |
+|---|---|
+| Compartment | `city-concierge` · `ocid1.compartment.oc1..aaaaaaaaqlal5iati3yzpmmoxritqchxzzjbzlng6ct33reysox4xfvt366q` |
+| VCN | `city-concierge-vcn` 10.1.0.0/16 (deliberately not 10.0.0.0/16, which poc-scraper uses) |
+| Subnet | `city-concierge-public` 10.1.0.0/24, public IPs allowed |
+| Security list | ingress TCP 22 / 80 / 443 + ICMP 3:4 only; **5432 never exposed**; egress all |
+| Instance | `city-concierge` · A1.Flex **2 OCPU / 12 GB**, Ubuntu 22.04 aarch64, 50 GB boot |
+| SSH key | `~/.ssh/city_concierge_oracle` (no passphrase — phase 07 CI deploys over SSH) |
+| Public IP | _pending launch_ |
 
 ## Decisions log
 
@@ -41,3 +58,41 @@ don't re-litigate. Keep it to one line per decision.
   was removed from the v1 working tree; it was never committed there.
 - 2026-08-05: `START-HERE.md` added as the human-facing runbook. The phase files are written
   for agent sessions; nothing was written for the operator.
+- 2026-08-05 (phase 01): Instance was already `SUSPENDED` / `BILLING_ISSUE` — billing account
+  `mlops-3` had closed, and `gcloud sql backups list` returned 0 items, so the deadline risk in
+  `01-data-rescue.md` had already fired. Recovered by linking project `mlops-491820` to open
+  billing account `01ECB5-4F0D38-D1E363` (msds694); the instance auto-resumed in ~15 min
+  (`SUSPENDED` → `MAINTENANCE` → `RUNNABLE`). **Unlink billing once phase 02 confirms the
+  restore, or the meter keeps running at ~$0.30/hr.**
+- 2026-08-05 (phase 01): `user_query_log` is **empty — 0 rows, exact `count(*)`**, table size
+  24 kB. The plan called it irreplaceable user telemetry; it was never populated. Nothing was
+  lost, but v2 should not plan any feature around inheriting historical demand signal, and the
+  belt-and-suspenders `user_query_log_*.sql` is a 901-byte schema-less stub by consequence.
+- 2026-08-05 (phase 01): Source DB is **1163 MB**, not the "tens of MB" the plan assumed.
+  `place_relations` alone is 810 MB (427 MB heap / 383 MB indexes) at 2,021,552 rows.
+  `place_embeddings_v2` HNSW index is 46 MB. Dropping the leave-behind tables (`place_embeddings`
+  120 MB, `city_chunks` 32 kB) reclaims ~120 MB. Still trivial against a 100 GB Oracle volume.
+- 2026-08-05 (phase 01): Auth used IAM DB auth (`cloudsql.iam_authentication = on`,
+  `gcloud sql generate-login-token` as the password, user `pjnhek@gmail.com`), not the
+  `POSTGRES_PASSWORD` from v1 `.env` — that password is the local Docker DB's, not Cloud SQL's.
+- 2026-08-05 (phase 01): Local `pg_dump` was 17.7 (Postgres.app) and cannot dump a PG18 server;
+  installed `postgresql@18` (18.4). Phase 02 must export
+  `PATH="/opt/homebrew/opt/postgresql@18/bin:$PATH"` before any `pg_restore`.
+- 2026-08-05 (phase 01): Off-machine copy went to iCloud Drive
+  (`~/Library/Mobile Documents/com~apple~CloudDocs/db_backups/city_concierge/`), checksum-verified
+  at the destination against `SHA256SUMS.txt`.
+- 2026-08-05 (phase 00): **Always Free A1 was halved to 2 OCPU / 12 GB on 2026-06-15**
+  (1,500 OCPU-hours + 9,000 GB-hours/month, down from 3,000 + 18,000), shipped as a silent
+  docs edit with no announcement. Every pre-June guide saying "4 OCPU / 24 GB free" is stale;
+  on this PAYG tenancy 4/24 would bill roughly $25-30/month. Instance sized 2/12.
+- 2026-08-05 (phase 00): Boot volume 50 GB, not 100. Post-slimming the DB is ~350 MB, and
+  47 GB of the 200 GB free block-storage allowance is already spent on poc-scraper.
+- 2026-08-05 (phase 00): OCI **budgets are alert-only and cannot cap spend**; compartment
+  quota policies are the only hard control. Gotchas found the hard way, for whoever writes
+  the phase-07 Terraform: (a) quota family names differ from limits service names —
+  memory lives under `compute-memory`, not `compute-core`; (b) a blanket
+  `zero <family> quotas` beats a later `set` during *enforcement* even though the
+  read API reports the `set` value, so use explicit `set` statements only; (c) quota changes
+  propagate slowly and a **deleted** policy keeps being enforced by OCID for minutes
+  afterward. Guardrail was verified by attempting a 4-OCPU launch and confirming
+  `QuotaExceeded` — an untested control is not a control.

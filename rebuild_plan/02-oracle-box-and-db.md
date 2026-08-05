@@ -31,17 +31,22 @@ a busy region. Two things to do the moment you read this, in parallel with the d
 
 | Resource | Always Free ceiling | This project |
 |---|---|---|
-| Ampere A1 | 4 OCPU + 24 GB RAM total | 1 VM, all 4 OCPU / 24 GB |
+| Ampere A1 | **2 OCPU + 12 GB RAM total** (halved 2026-06-15) | 1 VM, 2 OCPU / 12 GB |
 | AMD E2.1.Micro | 2 instances | 0 here (optional watchdog in phase 07) |
-| Block storage | 200 GB total, across all volumes | 100 GB boot volume on the A1 |
-| Object storage | ~20 GB across tiers | backup bucket, lifecycle-expired |
+| Block storage | 200 GB total, across all volumes | 50 GB boot on the A1 (47 GB already used by poc-scraper) |
+| Object storage | 10 GB Standard on a paid/PAYG account (20 GB total only on pure Free Tier) | backup bucket, lifecycle-expired |
 | Egress | 10 TB/month | not a constraint |
 
 ## Tasks
 
-- [ ] **1. Create the A1 instance** (user, in console): shape `VM.Standard.A1.Flex`,
-  4 OCPU / 24 GB, image **Ubuntu 22.04** (or 24.04), boot volume **100 GB**, and add your
-  SSH public key. Assign a public IPv4. Record the public IP in `PROGRESS.md`.
+- [ ] **1. Create the A1 instance**: shape `VM.Standard.A1.Flex`, **2 OCPU / 12 GB**,
+  image **Ubuntu 22.04 aarch64**, boot volume **50 GB**, SSH key
+  `~/.ssh/city_concierge_oracle`. Assign a public IPv4. Record the public IP in `PROGRESS.md`.
+
+  **2 OCPU / 12 GB is the whole Always Free A1 allowance as of 2026-06-15**, when Oracle
+  halved it from 4/24 (1,500 OCPU-hours + 9,000 GB-hours per month, down from 3,000 +
+  18,000) with no announcement. On a Pay As You Go tenancy, asking for 4/24 bills roughly
+  $25-30/month. Do not copy the 4/24 figure from older guides.
 
 - [ ] **2. Open ports in the VCN security list** (user, in console): ingress `0.0.0.0/0` on
   TCP **80** and **443**. Port 22 is open by default. **Do not open 5432.**
@@ -114,8 +119,16 @@ docker compose -f ~/stack/docker-compose.yml exec -T db \
 
 docker cp ~/city_concierge_*.dump "$(docker compose -f ~/stack/docker-compose.yml ps -q db)":/tmp/cc.dump
 docker compose -f ~/stack/docker-compose.yml exec -T db \
-  pg_restore -U cc -d city_concierge --no-owner --no-privileges --exit-on-error /tmp/cc.dump
+  pg_restore -U cc -d city_concierge --no-owner --no-privileges --exit-on-error \
+  --exclude-table=place_relations /tmp/cc.dump
 ```
+
+**Why `--exclude-table=place_relations`** (decided 2026-08-05 from phase-01 measurements):
+the source DB is 1163 MB, of which `place_relations` is 810 MB (427 heap / 383 indexes)
+across 2,021,552 rows — and the v2 slimmed schema drops it anyway (see `03`'s drop list).
+Skipping it cuts the restore to ~350 MB and saves the index build. The full table is still
+in the archived dump; if phase 04 turns out to need it, restore just that table with
+`pg_restore --table=place_relations`.
 
 `--no-owner --no-privileges` is required: the dump carries Cloud SQL role grants (including
 the `github-actions-deployer@...iam` role from migration `a1b2c3d4e5f6`) that do not exist
@@ -127,12 +140,17 @@ review the error list by hand — table, data, and index errors matter, ownershi
 ```bash
 docker compose -f ~/stack/docker-compose.yml exec -T db psql -U cc -d city_concierge -c "
 SELECT relname, n_live_tup FROM pg_stat_user_tables ORDER BY relname;"
-# exact spot-checks against source_row_counts.txt (~5,800 for places/embeddings):
+# exact spot-checks against source_row_counts.txt:
 docker compose -f ~/stack/docker-compose.yml exec -T db psql -U cc -d city_concierge -c "
-SELECT count(*) FROM places_raw;
-SELECT count(*) FROM place_embeddings_v2;
-SELECT count(*) FROM user_query_log;"
+SELECT count(*) FROM places_raw;          -- expect 5855
+SELECT count(*) FROM place_embeddings_v2; -- expect 5855
+SELECT count(*) FROM user_query_log;"     -- expect 0, see note
 ```
+
+**`user_query_log` is legitimately empty** (verified phase 01: `count(*) = 0`, 24 kB). It was
+never populated in v1. A zero here is a correct restore, not a failed one. This also removes
+the golden-set source phase 05 originally assumed — see the correction in `05-evals.md`.
+`place_relations` is intentionally absent per the exclude above.
 
 - [ ] **8. Verify pgvector, the view, and the functions actually survived:**
 

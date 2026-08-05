@@ -30,7 +30,7 @@ DB. Run the proxy on **5434**.
 
 ## Tasks
 
-- [ ] **1. Identify the instance and database names** (don't trust memory — verify):
+- [x] **1. Identify the instance and database names** (don't trust memory — verify):
 
 ```bash
 gcloud sql instances list --project mlops-491820
@@ -40,13 +40,13 @@ gcloud sql databases list --instance <INSTANCE_NAME> --project mlops-491820
 Expected: instance `mlops--city-concierge` (double dash), region visible in output.
 Record the exact `<PROJECT>:<REGION>:<INSTANCE>` connection name and `<DB_NAME>`.
 
-- [ ] **2. Start the proxy** (separate terminal, leave running):
+- [x] **2. Start the proxy** (separate terminal, leave running):
 
 ```bash
 cloud-sql-proxy <PROJECT>:<REGION>:<INSTANCE> --port 5434
 ```
 
-- [ ] **3. Dump — custom format (full) + plain SQL of the irreplaceable table:**
+- [x] **3. Dump — custom format (full) + plain SQL of the irreplaceable table:**
 
 ```bash
 mkdir -p ~/db_backups/city_concierge
@@ -66,7 +66,7 @@ Password: the `POSTGRES_PASSWORD` from the v1 `.env`. If IAM-auth is the only wo
 path, mirror the token flow in v1 `Makefile:369-392` (`gcloud sql generate-login-token`
 as the password, user = the IAM account).
 
-- [ ] **4. Capture row counts AND sizes from the source** (row counts verify the restore in
+- [x] **4. Capture row counts AND sizes from the source** (row counts verify the restore in
   phase 02; sizes tell you how much disk the Oracle volume needs and confirm the corpus is
   the size we think it is):
 
@@ -89,7 +89,7 @@ ORDER BY pg_total_relation_size(relid) DESC;" \
 The interesting number is `place_embeddings_v2`'s index size — that is the HNSW index, and
 it is the one thing that grows faster than the row count suggests.
 
-- [ ] **5. Copy the dump somewhere off-machine** (Drive/iCloud/external disk). A dump that
+- [x] **5. Copy the dump somewhere off-machine** (Drive/iCloud/external disk). A dump that
   exists in one place doesn't exist.
 
 ## Verification
