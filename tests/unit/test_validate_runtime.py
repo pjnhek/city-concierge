@@ -34,8 +34,14 @@ from app.pipeline.models import (
     SlotSpec,
     Stop,
     UserConstraints,
+    Violation,
 )
-from app.pipeline.validate import validate
+from app.pipeline.validate import (
+    ValidationResult,
+    candidate_place_ids,
+    hallucinated_stops,
+    validate,
+)
 
 PID_A = "ChIJaaaaaaaaaaaaaaaaaaaaaa"
 PID_B = "ChIJbbbbbbbbbbbbbbbbbbbbbb"
@@ -332,3 +338,286 @@ class TestTemporalCoherence:
         result = validate(it, _spec(), candidates)
         assert "temporal_coherence" in _checks(result.violations)
         assert result.caveats == []
+
+
+# --- slot_in_spec: a stop attributed to a slot the plan never had -------------
+
+
+class TestSlotInSpec:
+    """A stop's slot must be one of the plan's own SlotSpec indices: repair has
+    no candidate list to substitute from for an unplanned slot, and the
+    frontend has no planned position to render it against."""
+
+    def test_slot_above_the_planned_range_is_a_violation(self, db_ok):
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(stops=[_stop(PID_A, slot=5)])
+        result = validate(it, _spec(n=2), candidates)
+        assert "slot_in_spec" in _checks(result.violations)
+
+    def test_negative_slot_is_a_violation(self, db_ok):
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(stops=[_stop(PID_A, slot=-1)])
+        result = validate(it, _spec(n=2), candidates)
+        assert "slot_in_spec" in _checks(result.violations)
+
+    def test_a_slot_within_the_planned_range_is_clean(self, db_ok):
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(stops=[_stop(PID_A, slot=0)])
+        result = validate(it, _spec(n=2), candidates)
+        assert "slot_in_spec" not in _checks(result.violations)
+
+    def test_the_violation_names_the_offending_slot(self, db_ok):
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(stops=[_stop(PID_A, slot=5)])
+        result = validate(it, _spec(n=2), candidates)
+        offending = [v for v in result.violations if v.check == "slot_in_spec"]
+        assert [v.slot for v in offending] == [5]
+
+
+# --- pinned_slot_changed: refinement turns must leave un-mentioned slots alone -
+
+
+def _spec_with_pinned_slot0(pinned_place_id: str, *, n: int = 2) -> PlanSpec:
+    """A PlanSpec whose slot 0 is pinned via SlotSpec.keep_place_id.
+
+    `_spec()` never sets `keep_place_id` (parse only sets it on a refinement
+    turn), so this is a separate builder rather than a new `_spec()` kwarg
+    that every other test would have to know defaults to None.
+    """
+    slots = [SlotSpec(index=i, category="restaurant", query_text="dinner") for i in range(n)]
+    slots[0] = SlotSpec(
+        index=0, category="restaurant", query_text="dinner", keep_place_id=pinned_place_id
+    )
+    return PlanSpec(start_time=NOW, constraints=UserConstraints(), slots=slots)
+
+
+class TestPinnedSlotChanged:
+    """The surviving half of v1's refinement_minimal_edit: parse pins every
+    slot the user did not ask to change, and the composer is told to honor
+    it — but told is not enforced. This check is the enforcement."""
+
+    def test_pinned_slot_honored_has_no_violation(self, db_ok):
+        candidates = {0: [_candidate(PID_A)], 1: [_candidate(PID_B)]}
+        it = Itinerary(stops=[_stop(PID_A, 0), _stop(PID_B, 1)])
+        result = validate(it, _spec_with_pinned_slot0(PID_A), candidates)
+        assert "pinned_slot_changed" not in _checks(result.violations)
+
+    def test_pinned_slot_came_back_with_a_different_place_id_is_a_violation(self, db_ok):
+        candidates = {0: [_candidate(PID_A), _candidate(PID_C)], 1: [_candidate(PID_B)]}
+        it = Itinerary(stops=[_stop(PID_C, 0), _stop(PID_B, 1)])
+        result = validate(it, _spec_with_pinned_slot0(PID_A), candidates)
+        pinned = [v for v in result.violations if v.check == "pinned_slot_changed"]
+        assert [v.slot for v in pinned] == [0]
+
+    def test_pinned_slot_missing_from_the_itinerary_entirely_is_a_violation(self, db_ok):
+        candidates = {0: [_candidate(PID_A)], 1: [_candidate(PID_B)]}
+        it = Itinerary(stops=[_stop(PID_B, 1)])  # slot 0 never came back at all
+        result = validate(it, _spec_with_pinned_slot0(PID_A), candidates)
+        assert "pinned_slot_changed" in _checks(result.violations)
+
+    def test_a_pinned_slot_the_ladder_dropped_is_not_a_violation(self, db_ok):
+        # The ladder already reported slot 0 as a Relaxation and the user
+        # already saw it in the caveats; flagging it again here would send
+        # repair after a slot that provably has no candidates left.
+        candidates = {0: [], 1: [_candidate(PID_B)]}
+        it = Itinerary(stops=[_stop(PID_B, 1)])
+        result = validate(it, _spec_with_pinned_slot0(PID_A), candidates, unfilled_slots=[0])
+        assert "pinned_slot_changed" not in _checks(result.violations)
+
+
+# --- category_mismatched_slots via validate: strict vs family scoring diverge -
+
+
+class TestCategoryMismatchedSlotsStrictVsFamily:
+    """category_matches_strict maps a small set of lowercase keywords (omakase,
+    sushi, ramen, tacos, cocktails, dessert) to an exact primary_type
+    whitelist and falls back to category_matches (family-level) for anything
+    else. Both checks read the same `requested_primary_types[stop.slot]`."""
+
+    def test_exact_strict_match_has_no_strict_violation(self, db_ok):
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["ramen"]),
+            stops=[_stop(PID_A, 0, primary_type="Ramen Restaurant")],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance_strict" not in _checks(result.violations)
+
+    def test_keyword_style_request_is_invisible_to_family_level_scoring(self, db_ok):
+        # family_of() only recognizes literal Title Case primary_type strings
+        # ("Ramen Restaurant"), never the bare keyword the strict table keys
+        # on ("ramen"). So family_of("ramen") is always None, and
+        # category_matches (used by category_compliance) always reports a
+        # mismatch here even though category_compliance_strict, one line
+        # above, correctly matched the same stop. This is the surviving
+        # divergence between the two checks: it runs strict-passes/
+        # family-fails, not the reverse (see PR notes: the reverse direction
+        # is not constructible given family_of's exact-string lookup).
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["ramen"]),
+            stops=[_stop(PID_A, 0, primary_type="Ramen Restaurant")],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance" in _checks(result.violations)
+        assert "category_compliance_strict" not in _checks(result.violations)
+
+    def test_an_unmapped_full_type_falls_back_to_family_for_both_checks(self, db_ok):
+        # "Sushi Restaurant" is not a key in the strict keyword table (its
+        # lowercase form has a space in it), so category_matches_strict
+        # falls back to category_matches. Both should agree: same family
+        # ("restaurant"), different exact type, so both pass.
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["Sushi Restaurant"]),
+            stops=[_stop(PID_A, 0, primary_type="Ramen Restaurant")],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance" not in _checks(result.violations)
+        assert "category_compliance_strict" not in _checks(result.violations)
+
+    def test_primary_type_none_is_a_mismatch_for_both_checks(self, db_ok):
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["Restaurant"]),
+            stops=[_stop(PID_A, 0, primary_type=None)],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        checks = _checks(result.violations)
+        assert "category_compliance" in checks
+        assert "category_compliance_strict" in checks
+
+    def test_empty_requested_primary_types_abstains_from_both_checks(self, db_ok):
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=[]),
+            stops=[_stop(PID_A, 0, primary_type=None)],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        checks = _checks(result.violations)
+        assert "category_compliance" not in checks
+        assert "category_compliance_strict" not in checks
+
+
+# --- hallucinated_stops / candidate_place_ids as directly-imported functions --
+
+
+class TestCandidatePlaceIdsAndHallucinatedStops:
+    """Tested directly, not only through validate(), because repair (a future
+    caller) needs the same primitives without paying for a full validate()
+    run over every other check."""
+
+    def test_candidate_place_ids_is_empty_for_an_empty_candidates_mapping(self):
+        assert candidate_place_ids({}) == set()
+
+    def test_candidate_place_ids_ignores_a_slot_with_no_candidates(self):
+        candidates = {0: [], 1: [_candidate(PID_A)]}
+        assert candidate_place_ids(candidates) == {PID_A}
+
+    def test_candidate_place_ids_dedupes_a_place_id_offered_in_two_slots(self):
+        # A place near two slot centroids can legitimately appear in both
+        # retrieval lists; the allowed set must not double-count it.
+        candidates = {0: [_candidate(PID_A)], 1: [_candidate(PID_A)]}
+        assert candidate_place_ids(candidates) == {PID_A}
+
+    def test_hallucinated_stops_is_empty_against_an_empty_itinerary(self):
+        assert hallucinated_stops(Itinerary(stops=[]), {}) == []
+
+    def test_hallucinated_stops_flags_every_stop_when_candidates_is_empty(self):
+        it = Itinerary(stops=[_stop(PID_A, 0), _stop(PID_B, 1)])
+        flagged = hallucinated_stops(it, {})
+        assert {s.place_id for s in flagged} == {PID_A, PID_B}
+
+    def test_hallucinated_stops_ignores_a_stop_whose_place_id_is_offered_elsewhere(self):
+        # Offered under slot 0's list, committed to slot 1 — still allowed,
+        # since membership is checked across all slots (see
+        # TestHallucinatedPlaceIds above for the same rule via validate()).
+        candidates = {0: [_candidate(PID_A)], 1: []}
+        it = Itinerary(stops=[_stop(PID_A, 1)])
+        assert hallucinated_stops(it, candidates) == []
+
+
+# --- ValidationResult.ok -------------------------------------------------------
+
+
+class TestValidationResultOk:
+    """`ok` is what the request path checks before returning a response. It
+    must track violations only — a caveat is not a reason to fail a request
+    whose itinerary is otherwise completely valid."""
+
+    def test_ok_is_true_with_no_violations_and_no_caveats(self):
+        assert ValidationResult().ok is True
+
+    def test_ok_is_false_when_a_violation_is_present(self):
+        result = ValidationResult(violations=[Violation(check="slot_in_spec", detail="x")])
+        assert result.ok is False
+
+    def test_a_caveat_alone_does_not_make_ok_false(self):
+        # A DB outage produces a caveat, not a violation (see
+        # TestFailureModes above). If a caveat could flip ok to False, an
+        # unreachable Postgres would 500 an itinerary nothing else found
+        # wrong with.
+        result = ValidationResult(caveats=["I could not confirm opening hours just now."])
+        assert result.ok is True
+
+
+# --- multiple simultaneous violations ------------------------------------------
+
+
+class TestMultipleSimultaneousViolations:
+    def test_hallucination_rationale_drift_and_walking_budget_all_report_together(self, db_ok):
+        # Each pure check in validate() is its own independent _closed() call
+        # over the whole itinerary; nothing about finding one violation
+        # should suppress another, even when they land on different stops.
+        far = {"latitude": 37.90, "longitude": -122.41}  # ~13 km north of PID_B
+        candidates = {0: [_candidate(PID_A)], 1: [_candidate(PID_B)]}
+        it = Itinerary(
+            constraints=UserConstraints(walking_budget_m=2400),
+            stops=[
+                _stop(PID_A, 0, rationale="Walking-distance alternative for Somewhere Else"),
+                _stop(GHOST, 1, **far),
+            ],
+        )
+        result = validate(it, _spec(), candidates)
+        checks = _checks(result.violations)
+        assert "no_hallucinated_place_ids" in checks
+        assert "rationale_stop_alignment" in checks
+        assert "walking_budget_respected" in checks
+
+
+# --- geographic_coherence vs walking_budget_respected: different failure modes -
+
+
+class TestGeographicCoherenceVsWalkingBudget:
+    """geographic_coherence (per-leg budget = total / (num_stops - 1)) and
+    walking_budget_respected (whole-trip total) are scored by two separate
+    _scalar() checks in validate(), so a run can trip one without the other."""
+
+    def test_one_bad_leg_fails_geographic_coherence_while_the_total_still_fits(self, db_ok):
+        # per_leg_budget = 2400 / 2 legs = 1200m. Leg 1 (A -> B) blows well
+        # past its own 1200m share; leg 2 (B -> C) is tiny. The SUM (~1900m)
+        # still fits the whole-trip budget (2400m), so walking_budget_respected
+        # passes even though geographic_coherence does not.
+        candidates = {0: [_candidate(PID_A)], 1: [_candidate(PID_B)], 2: [_candidate(PID_C)]}
+        it = Itinerary(
+            constraints=UserConstraints(walking_budget_m=2400),
+            stops=[
+                _stop(PID_A, 0),  # latitude=37.78 (the _stop() default)
+                _stop(PID_B, 1, latitude=37.796),  # ~1780m north of PID_A
+                _stop(PID_C, 2, latitude=37.797),  # ~110m further north
+            ],
+        )
+        result = validate(it, _spec(n=3), candidates)
+        checks = _checks(result.violations)
+        assert "geographic_coherence" in checks
+        assert "walking_budget_respected" not in checks
+
+    # The reverse direction (walking_budget_respected fails while
+    # geographic_coherence passes) is not constructible: geographic_coherence
+    # requires every MEASURED leg to individually fit total_budget / L (L =
+    # num_stops - 1, all legs including any unmeasured ones), so if every
+    # measured leg passes, their sum can never exceed L * (total_budget / L)
+    # = total_budget. Whenever geographic_coherence is fully satisfied,
+    # walking_budget_respected is provably satisfied too. See the PR
+    # description for the full argument; no test is written for it because
+    # it would never fail for a reason the app got wrong.
