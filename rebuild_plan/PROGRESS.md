@@ -70,8 +70,12 @@ don't re-litigate. Keep it to one line per decision.
   `mlops-3` had closed, and `gcloud sql backups list` returned 0 items, so the deadline risk in
   `01-data-rescue.md` had already fired. Recovered by linking project `mlops-491820` to open
   billing account `01ECB5-4F0D38-D1E363` (msds694); the instance auto-resumed in ~15 min
-  (`SUSPENDED` → `MAINTENANCE` → `RUNNABLE`). **Unlink billing once phase 02 confirms the
-  restore, or the meter keeps running at ~$0.30/hr.**
+  (`SUSPENDED` → `MAINTENANCE` → `RUNNABLE`). Billing was **unlinked again the same day** once
+  the dump verified — total meter time ~35 min, well under $1. Project `mlops-491820` is
+  deliberately left `ACTIVE` (not deleted) until phase 02's restore verifies; to re-dump, run
+  `gcloud billing projects link mlops-491820 --billing-account=01ECB5-4F0D38-D1E363` and wait
+  ~15 min for `RUNNABLE`. **Delete the GCP project only after phase 02 passes** — and do any
+  `terraform destroy` before `gs://mlops-491820-terraform-state` goes away.
 - 2026-08-05 (phase 01): `user_query_log` is **empty — 0 rows, exact `count(*)`**, table size
   24 kB. The plan called it irreplaceable user telemetry; it was never populated. Nothing was
   lost, but v2 should not plan any feature around inheriting historical demand signal, and the
@@ -79,7 +83,10 @@ don't re-litigate. Keep it to one line per decision.
 - 2026-08-05 (phase 01): Source DB is **1163 MB**, not the "tens of MB" the plan assumed.
   `place_relations` alone is 810 MB (427 MB heap / 383 MB indexes) at 2,021,552 rows.
   `place_embeddings_v2` HNSW index is 46 MB. Dropping the leave-behind tables (`place_embeddings`
-  120 MB, `city_chunks` 32 kB) reclaims ~120 MB. Still trivial against a 100 GB Oracle volume.
+  120 MB, `city_chunks` 32 kB) reclaims ~120 MB. Note the phase-00 "~350 MB post-slimming"
+  figure assumes `place_query_hits` (36 MB) and most of `place_relations` (810 MB) are also
+  dropped or pruned — decide that explicitly in phase 02, because keeping `place_relations`
+  whole means ~1 GB, not 350 MB. Either way it fits the 50 GB boot volume comfortably.
 - 2026-08-05 (phase 01): Auth used IAM DB auth (`cloudsql.iam_authentication = on`,
   `gcloud sql generate-login-token` as the password, user `pjnhek@gmail.com`), not the
   `POSTGRES_PASSWORD` from v1 `.env` — that password is the local Docker DB's, not Cloud SQL's.
