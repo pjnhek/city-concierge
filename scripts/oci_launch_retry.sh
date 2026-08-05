@@ -43,6 +43,13 @@ FALLBACK_AFTER=$((2 * 3600 / INTERVAL))   # ~2 hours of attempts
 
 log() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1"; }
 
+# Desktop alert, so you don't have to babysit a log file. Silent no-op off macOS.
+notify() {  # notify <title> <message> <sound>
+  command -v osascript >/dev/null 2>&1 || return 0
+  osascript -e "display notification \"$2\" with title \"$1\" sound name \"${3:-Glass}\"" \
+    >/dev/null 2>&1 || true
+}
+
 # Idempotence: never launch a second box.
 #
 # Must fail CLOSED. An earlier version tested "output is non-empty", which a CLI
@@ -97,6 +104,11 @@ while true; do
       --query 'data[0]."public-ip"' --raw-output 2>/dev/null)
     log "public IP: $ip"
     log "ssh -i ~/.ssh/city_concierge_oracle ubuntu@$ip"
+
+    # Durable marker any later session (or you) can read without the log.
+    printf 'instance_id=%s\npublic_ip=%s\nocpus=%s\nmemory_gb=%s\nlaunched_at=%s\n' \
+      "$id" "$ip" "$OCPUS" "$MEM" "$(date '+%Y-%m-%d %H:%M:%S')" > "$HOME/.city-concierge-instance"
+    notify "Oracle A1 is UP" "${OCPUS} OCPU / ${MEM} GB at $ip — phase 02 can start" "Glass"
     exit 0
   fi
 
@@ -105,7 +117,8 @@ while true; do
   elif printf '%s' "$out" | grep -q 'QuotaExceeded'; then
     reason="quota exceeded (check the quota policy)"
   elif printf '%s' "$out" | grep -qi 'expired\|NotAuthenticated'; then
-    log "attempt $attempt: AUTH FAILED — check the APIKEY profile in ~/.oci/config"
+    log "attempt $attempt: AUTH FAILED — re-run 'oci session authenticate --region us-sanjose-1 --profile-name DEFAULT' then restart this script"
+    notify "A1 retry STOPPED" "OCI session expired — re-authenticate and restart the loop" "Basso"
     exit 1
   else
     reason=$(printf '%s' "$out" | grep -oE '"message": "[^"]*"' | head -1)
