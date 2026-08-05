@@ -7,8 +7,8 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 |---|---|---|---|
 | 00 Oracle signup + A1 capacity | ⏸ blocked: **Out of host capacity** | compartment/VCN/subnet/security-list/quotas all done; only the A1 launch is blocked. Retry with `scripts/oci_launch_retry.sh` | 2026-08-05 |
 | 01 Data rescue | ✅ done | dump verified, 2 locations. Source DB **1163 MB** (size the Oracle volume from this) | 2026-08-05 |
-| 02 Oracle box + DB + backups | ☐ not started | | |
-| 03 Repo scaffold | ☐ not started | | |
+| 02 Oracle box + DB + backups | ⏸ blocked: waiting on 00 (A1 capacity) | | |
+| 03 Repo scaffold | ▶ split-run: tasks 1, 2, 4, 6 done; **3 and 5 written but UNVERIFIED** | no DB exists, so the alembic stamp and the `/health` smoke test have never run. See "Phase 03 deferred items" below | 2026-08-05 |
 | 04 Pipeline backend | ☐ not started | | |
 | 05 Evals | ☐ not started | | |
 | 06 Frontend | ☐ not started | | |
@@ -50,6 +50,34 @@ tail -f /tmp/a1-launch.log
 ```
 
 Note: a freshly uploaded API key takes ~1 minute to propagate before it authenticates.
+
+## Phase 03 deferred items (nothing here has touched a database)
+
+Phase 03 ran split per the table at the top of `03-new-repo-scaffold.md`. Three artifacts
+exist, compile, and have been read-reviewed, but **none of them has been executed against
+Postgres**, because phase 02 is blocked. Do not read the green test suite as covering them.
+
+| Artifact | State | What still has to happen |
+|---|---|---|
+| `alembic/versions/..._a1f4c9d20e11_baseline_slimmed_schema.py` | written, never applied | `alembic upgrade head` on a fresh DB, or `stamp head` on the restored box |
+| `scripts/one_time_db_cleanup.sql` | written, never run | run it on the box, then its trailing sanity-check block |
+| `app/main.py:/health` + `tests/e2e/test_health.py` | written, test **skipped** | `DATABASE_URL=... uv run pytest tests/e2e` must turn 2 skips into 2 passes |
+
+The e2e test is deliberately **not** mocked. A monkeypatched `get_conn` would have made this
+check green while proving nothing about the connection string, the pool, or the Postgres on
+the other end. It skips instead, loudly, and `pytest -v` names it as skipped.
+
+Non-DB verification that DID pass, in full (2026-08-05):
+
+```
+uv run ruff check .        All checks passed!
+uv run mypy app/           Success: no issues found in 15 source files
+uv run pytest tests/       240 passed, 2 skipped
+grep -rE "langchain|langgraph|mlflow" app/ scripts/ pyproject.toml    (no matches)
+```
+
+The fourth verification command (`uvicorn` + `curl /health`) was **not run**. The 03b
+checklist at the bottom of the phase file is the exact list of what closes this out.
 
 ## Decisions log
 
@@ -124,6 +152,50 @@ don't re-litigate. Keep it to one line per decision.
   (1,500 OCPU-hours + 9,000 GB-hours/month, down from 3,000 + 18,000), shipped as a silent
   docs edit with no announcement. Every pre-June guide saying "4 OCPU / 24 GB free" is stale;
   on this PAYG tenancy 4/24 would bill roughly $25-30/month. Instance sized 2/12.
+- 2026-08-05 (phase 03): **`ItineraryState` does not survive the port.** v1's graph state
+  carried LangChain `BaseMessage`s under a LangGraph `add_messages` reducer plus step
+  counters, revision hints and forced-commit telemetry, all of which existed to drive the
+  tool loop. Every check in `checks.py` only ever read `state.stops` and `state.constraints`,
+  so v2 defines `Itinerary{constraints, stops}` in `app/pipeline/models.py` and the checks
+  take that. A unit test asserts `Itinerary.model_fields == {"constraints", "stops"}` so the
+  loop cannot creep back in through this door.
+- 2026-08-05 (phase 03): Two files were added that the phase-03 target tree did not list,
+  because the port does not compile without them. `app/pipeline/models.py` was scheduled for
+  phase 04, but `validate.py` needs `Stop`/`UserConstraints`; it holds the non-graph subset of
+  v1 `app/agent/state.py`. `app/geo.py` (v1 `app/agent/planning.py`) sits at app level, not
+  under `pipeline/`, because both `pipeline/validate.py` and `services/directions.py` need
+  `haversine_m` and neither is a parent of the other. v1's `remaining_walking_budget_m` and
+  `suggested_radius_m` were dropped with the loop that sized the next tool call.
+- 2026-08-05 (phase 03): `refinement_minimal_edit` **dropped** (the phase file authorized
+  this). It was ~230 of `checks.py`'s 631 lines, coupled to eval-harness
+  `state.scratch['refinement_context']` / `['prior_committed_stops']` payloads and to a
+  multi-turn refinement flow v2 does not have. The other 9 checks ported intact. It comes
+  back if and when v2 gains a refinement turn.
+- 2026-08-05 (phase 03): `itinerary_violations` still **fails open** on DB errors (a check
+  that cannot reach Postgres is skipped, not counted as a violation). In v1 that was benign:
+  the check ran inside the revision loop, so a blind pass had a loop behind it. In v2 this
+  function IS the runtime guard, with nothing after it, so a DB outage ships an unvalidated
+  itinerary. Behavior ported unchanged on purpose. **Phase 04 must decide** whether a subset
+  (at minimum `no_hallucinated_place_ids`) should fail closed instead.
+- 2026-08-05 (phase 03): `BookingProvider` is v1's `Provider` literal exactly:
+  `resy | tock | opentable | google_maps | unknown`. An earlier draft invented
+  `yelp | website`; v1 has no Yelp detection anywhere in the tree, and `google_maps` vs
+  `unknown` are two different frontend buttons ("Open in Google Maps" vs "Open venue
+  website"), so collapsing them would mislabel the affordance. Caught by the porting
+  subagent, which stopped rather than reshaping shared type surface.
+- 2026-08-05 (phase 03): The ingest script **loses query-level resumability**. v2's schema
+  drops `places_ingest_query_checkpoints`, `places_ingest_query_proposals` and
+  `place_query_hits`, so an interrupted run restarts from the first seed query. `upsert_places`
+  is idempotent, so a restart re-spends Google API calls but does not duplicate rows. The
+  phase file said to prefer simplifying the script over re-adding a table; this is the cost.
+- 2026-08-05 (phase 03): `configs/model.yaml` is wired into `app/config.py` via
+  `load_model_config()`, with env vars overriding the file. Without that the file would be
+  decoration and phase 04 would have to invent the loader. `app/db_pool.py` was merged into
+  `app/db.py` (the v1 split existed to isolate FastAPI wiring; v2 has one dependency
+  function). There is deliberately no module-level `settings` singleton in v2.
+- 2026-08-05 (phase 03): `chain_arrival_times` now raises `ValueError` on too few leg
+  durations where v1 raised `IndexError` from an out-of-range index. Retiming with a short
+  leg list is a caller bug and should say so.
 - 2026-08-05 (phase 00): Boot volume 50 GB, not 100. Post-slimming the DB is ~350 MB, and
   47 GB of the 200 GB free block-storage allowance is already spent on poc-scraper.
 - 2026-08-05 (phase 00): OCI **budgets are alert-only and cannot cap spend**; compartment
