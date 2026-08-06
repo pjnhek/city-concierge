@@ -215,26 +215,40 @@ in-process ASGI transport, which buffers and cannot measure TTFB).
 
 | query | llm_calls | ttfb | total | outcome |
 |---|---|---|---|---|
-| ordinary | 2 | 0.24s | 7.30s | 2 stops, no violations |
-| refinement | 2 | 0.01s | 5.16s | kept the pinned stop, changed the other |
-| over-constrained | 2 | 0.02s | 5.58s | 1 stop **with** caveats naming the relaxation |
-| impossible | 3 | 0.01s | 7.34s | **no itinerary**, explains why |
+| ordinary | 2 | 0.25s | 4.67s | 2 stops, no violations |
+| refinement | 2 | 0.01s | 4.52s | kept the pinned stop, changed the other |
+| over-constrained | 2 | 0.01s | 4.05s | 1 stop **with** caveats naming the relaxation |
+| impossible | 3 | 0.01s | 6.01s | **no itinerary**, explains why |
 
 | target | result |
 |---|---|
-| <= 3 LLM calls | **3** max, 2 typical |
-| first SSE event < 1s | **0.24s** worst |
-| p50 < 6s end-to-end | **6.44s** across the 4 (6.07s for the ordinary query alone) |
+| <= 3 LLM calls | **3** max, 2 typical ✅ |
+| first SSE event < 1s | **0.25s** worst ✅ |
+| p50 < 6s end-to-end | **4.59s** ✅ |
 
-**The p50 target is missed by roughly 7%, and it is not our code.** A timing
-breakdown of the ordinary query: parse 1.84-2.58s, compose 2.75-3.72s, retrieve
-0.37-0.87s, retime 0.00s (no Directions key, haversine fallback), everything else
-0.05s. About 93% is OpenAI API latency on two sequential calls that cannot be
-parallelised, because retrieval needs the parse output and composition needs the
-candidates. The pipeline's own work is ~0.5s.
+**All four checks passed and every target was met.**
 
-Note also that 3 of the 4 smoke queries are deliberately adversarial. A realistic
-traffic mix looks like the ordinary query, which sits at 6.07s.
+### The model was chosen by measurement, not by default
+
+The first passing run used `gpt-4o-mini` and missed p50 at 6.44s. A breakdown showed
+~93% of a request is provider latency on two sequential calls that cannot be
+parallelised (parse 1.8-2.6s, compose 2.8-3.7s, retrieval 0.4-0.9s, everything else
+0.05s), so the only honest levers were a different model or a worse answer.
+
+Benchmarked on the four smoke queries:
+
+| model | p50 | outcome |
+|---|---|---|
+| `gpt-4o-mini` | 6.44s | all pass, misses the target |
+| `gpt-4.1-nano` | 5.19s | **FAILS the refinement turn** |
+| `gpt-5.4-mini` | 3.97-4.99s | all pass, over three runs |
+| `gpt-5-mini` / `gpt-5-nano` | 27-40s per request | reasoning models; disqualified |
+
+`gpt-4.1-nano` is fast but did not reliably mark which slot to keep, so a refinement
+silently changed nothing. Speed is worth nothing if the refinement turn breaks.
+`gpt-5.4-mini` is now the checked-in default. This is exactly the swap v2's config
+was built for: one line of YAML, no code change, because there is no registry and no
+adapter layer.
 
 ## Verification
 

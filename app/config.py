@@ -134,7 +134,7 @@ class ModelConfig(BaseModel):
     """Resolved model configuration: `configs/model.yaml` with env on top."""
 
     provider: str = "openai"
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-5.4-mini"
     temperature: float = 0.0
     parse: StageConfig = Field(default_factory=StageConfig)
     compose: StageConfig = Field(default_factory=StageConfig)

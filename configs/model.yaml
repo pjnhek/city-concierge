@@ -4,11 +4,18 @@
 # these values. This file is the checked-in default so a fresh clone runs
 # without a populated .env.
 #
-# v2's architecture must work with any structured-output-capable model;
-# gpt-4o-mini is the cheap/fast anchor, not a hard dependency.
+# v2's architecture must work with any structured-output-capable model; the
+# model below is the cheap/fast anchor, not a hard dependency.
+#
+# Chosen by measurement, 2026-08-05. Benchmarked against the four live smoke
+# queries: gpt-4o-mini p50 6.44s, gpt-5.4-mini p50 3.97-4.99s over three runs
+# with all four queries passing. gpt-4.1-nano was faster still (p50 5.19s) but
+# FAILED the refinement turn -- it did not reliably mark which slot to keep --
+# and gpt-5-mini/gpt-5-nano are reasoning models that took 27-40s per request.
+# Speed is worth nothing here if the refinement turn breaks.
 
 provider: openai
-model: gpt-4o-mini
+model: gpt-5.4-mini
 temperature: 0.0
 
 # Per-stage overrides. Anything omitted inherits the flat values above, so

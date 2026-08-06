@@ -64,8 +64,9 @@ your slot. The home region cannot be changed after signup.
 
 - Python 3.10+, ruff (line-length 100, rules E,F,I,N,UP,B,SIM), pytest with `asyncio_mode = "auto"`.
 - **No LangChain/LangGraph, no MLflow, no `sys.path` hacks** in v2. Provider SDKs directly.
-- Model config from env/`configs/model.yaml` only. Default anchor: `openai/gpt-4o-mini`
-  (cheap + fast), but v2's architecture must work with any structured-output-capable model.
+- Model config from env/`configs/model.yaml` only. Default anchor: `openai/gpt-5.4-mini`
+  (cheap + fast, chosen by measurement in phase 04), but v2's architecture must work with
+  any structured-output-capable model.
 - All secrets via `.env` (gitignored); `.env.example` documents every var.
 - The composer may only emit `place_id`s that appear in the candidate lists it was given —
   enforced server-side by validation, not by prompt hope.
