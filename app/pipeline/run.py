@@ -196,6 +196,75 @@ def _pinned_slot_caveats(
     return out
 
 
+# Violations that mean "this is the wrong place" or "it is shut", rather than
+# "this is a compromise". A stop still failing one of these after deterministic
+# repair AND the bounded retry is dropped rather than shipped: recommending a
+# pizza shop for a vegan dessert request, or a restaurant that closed an hour
+# ago, is not a weaker answer than saying nothing, it is a worse one. Budget
+# and rating misses are genuine compromises and still ship, with a caveat.
+# (Product decision, 2026-08-05; see PROGRESS.md.)
+DROP_ON_VIOLATION: frozenset[str] = frozenset(
+    {"category_compliance", "category_compliance_strict", "temporal_coherence"}
+)
+
+
+def _drop_unfixable_stops(
+    itinerary: Itinerary, spec: PlanSpec, validation: ValidationResult
+) -> tuple[Itinerary, list[str]]:
+    """Remove stops nothing could fix, and say what went missing.
+
+    A pinned slot is exempt: the user explicitly asked to keep that place, and
+    `_pinned_slot_caveats` already explains its problem. Dropping it would
+    overrule an instruction rather than honour it.
+    """
+    pinned = {s.index for s in spec.slots if s.keep_place_id is not None}
+    doomed = {
+        v.slot
+        for v in validation.violations
+        if v.check in DROP_ON_VIOLATION and v.slot is not None and v.slot not in pinned
+    }
+    if not doomed:
+        return itinerary, []
+
+    wanted = {s.index: s for s in spec.slots}
+    caveats = []
+    for slot in sorted(doomed):
+        asked_for = wanted[slot].query_text if slot in wanted else "that stop"
+        caveats.append(
+            f"I could not find anywhere for {asked_for!r} that actually fits, so I left "
+            f"it out rather than suggest somewhere unsuitable."
+        )
+    kept = [stop for stop in itinerary.stops if stop.slot not in doomed]
+    # The narrative was written when those stops were still in the itinerary,
+    # so it describes places that are no longer there. Leaving it would be a
+    # worse lie than the one dropping them fixed: prose recommending a venue
+    # the itinerary does not contain. It is rewritten deterministically rather
+    # than regenerated, because regenerating costs a fourth model call and the
+    # facts are already known.
+    return (
+        itinerary.model_copy(
+            update={"stops": kept, "narrative": _narrative_for(kept, caveats)}
+        ),
+        caveats,
+    )
+
+
+def _narrative_for(stops: list[Stop], drop_caveats: list[str]) -> str:
+    """Plain prose for an itinerary the composer's own narrative no longer fits."""
+    if not stops:
+        return (
+            "I could not find anything that genuinely fits what you asked for, so I "
+            "would rather say so than send you somewhere unsuitable. "
+            + " ".join(drop_caveats)
+        )
+    parts = []
+    for position, stop in enumerate(stops):
+        when = f" around {stop.arrival_time:%H:%M}" if stop.arrival_time else ""
+        lead = "Start at" if position == 0 else "Then head to"
+        parts.append(f"{lead} {stop.name}{when}.")
+    return " ".join(parts) + " " + " ".join(drop_caveats)
+
+
 def _retry_instructions(validation: ValidationResult) -> str:
     lines = [
         "Your previous answer had problems the server could not fix by substitution.",
@@ -327,6 +396,14 @@ async def run_pipeline(
         if not validation.violations:
             break
 
+        # Only spend the retry on something worth fixing. A violation we would
+        # ship anyway (slightly over budget, a clumsily worded reason) is a
+        # compromise, and paying a whole model call to re-litigate it buys the
+        # user nothing but latency. Retry only when a stop is otherwise going
+        # to be dropped, which is the case where a second opinion can still
+        # save the itinerary.
+        if not any(v.check in DROP_ON_VIOLATION for v in validation.violations):
+            break
         if attempt + 1 < MAX_COMPOSE_ATTEMPTS:
             extra_instructions = _retry_instructions(validation)
 
@@ -334,6 +411,8 @@ async def run_pipeline(
         itinerary, validation = best
     caveats += validation.caveats
     caveats += _pinned_slot_caveats(itinerary, spec, validation)
+    itinerary, dropped_caveats = _drop_unfixable_stops(itinerary, spec, validation)
+    caveats += dropped_caveats
 
     await emit("phase", {"phase": "routing"})
     seeded_arrivals = {s.slot: s.arrival_time for s in itinerary.stops}

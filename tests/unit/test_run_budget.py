@@ -105,8 +105,30 @@ def stages(monkeypatch):
 
 
 def _violation() -> ValidationResult:
+    """A violation that survives repair but does NOT cause the stop to be dropped.
+
+    `constraints_satisfied` is a compromise (slightly over budget), so the
+    stop still ships. The retry tests below are about WHICH ATTEMPT wins, and
+    using a drop-class violation like `temporal_coherence` would empty the
+    itinerary and leave them asserting on a stop that correctly no longer
+    exists. Dropping has its own tests in TestDroppingUnfixableStops.
+    """
     return ValidationResult(
-        violations=[Violation(check="temporal_coherence", slot=0, detail="closed")]
+        violations=[Violation(check="constraints_satisfied", slot=0, detail="over budget")]
+    )
+
+
+def _retryable_violation() -> ValidationResult:
+    """Drop-class, so it triggers a retry, but aimed at a slot with no stop.
+
+    The retry only fires for violations that would otherwise cost a stop, and
+    `_drop_unfixable_stops` removes the stop for the violated slot. Pointing
+    this at slot 1 of a one-slot itinerary gives the retry tests below a
+    reason to retry while leaving stop 0 in place to assert on -- otherwise
+    they would be asserting on a stop the pipeline correctly deleted.
+    """
+    return ValidationResult(
+        violations=[Violation(check="category_compliance", slot=1, detail="wrong type")]
     )
 
 
@@ -118,7 +140,7 @@ class TestCallBudget:
 
     async def test_an_unfixable_violation_costs_at_most_three(self, stages):
         # Every validation fails, so repair cannot help and the retry fires.
-        stages["validations"] = [_violation()]
+        stages["validations"] = [_retryable_violation()]
         result = await run_pipeline("drinks", None, NOW)
 
         assert result.llm_calls == 3, "parse + compose + one retry is the ceiling"
@@ -127,18 +149,16 @@ class TestCallBudget:
     async def test_there_is_no_path_to_a_fourth_call(self, stages):
         # The property that matters: v1 spent 3-8 sequential calls because the
         # model drove the loop. No input may reopen that door.
-        stages["validations"] = [_violation()]
+        stages["validations"] = [_retryable_violation()]
         result = await run_pipeline("drinks", None, NOW)
         assert result.llm_calls <= 3
 
     async def test_the_retry_is_told_what_was_wrong(self, stages):
-        stages["validations"] = [_violation()]
+        stages["validations"] = [_retryable_violation()]
         await run_pipeline("drinks", None, NOW)
 
         assert stages["instructions"][0] is None
-        assert "temporal_coherence" in (stages["instructions"][1] or "") or "closed" in (
-            stages["instructions"][1] or ""
-        )
+        assert "wrong type" in (stages["instructions"][1] or "")
 
 
 class TestRetryKeepsTheBestAttempt:
@@ -149,23 +169,27 @@ class TestRetryKeepsTheBestAttempt:
         # quality.
         worse = ValidationResult(
             violations=[
-                Violation(check="temporal_coherence", slot=0, detail="closed"),
-                Violation(check="category_compliance", slot=0, detail="wrong type"),
+                Violation(check="category_compliance", slot=1, detail="wrong type"),
+                Violation(check="rationale_stop_alignment", slot=0, detail="vague"),
             ]
         )
         stages["compositions"] = [_itinerary(PID_A), _itinerary(PID_B)]
         # attempt 0: 1 violation, repair does not clear it (same result twice),
         # attempt 1: 2 violations.
-        stages["validations"] = [_violation(), _violation(), worse, worse]
+        stages["validations"] = [
+            _retryable_violation(), _retryable_violation(), worse, worse
+        ]
 
         result = await run_pipeline("drinks", None, NOW)
 
-        assert [v for v in result.violations] == ["temporal_coherence"]
+        assert result.violations == ["category_compliance"]
         assert result.itinerary.stops[0].place_id == PID_A
 
     async def test_a_better_retry_is_kept(self, stages):
         stages["compositions"] = [_itinerary(PID_A), _itinerary(PID_B)]
-        stages["validations"] = [_violation(), _violation(), ValidationResult()]
+        stages["validations"] = [
+            _retryable_violation(), _retryable_violation(), ValidationResult()
+        ]
 
         result = await run_pipeline("drinks", None, NOW)
 
@@ -176,7 +200,7 @@ class TestRetryKeepsTheBestAttempt:
         # Only the first attempt streams its narrative. On a tie, replacing it
         # would swap the prose out from under the reader for no gain.
         stages["compositions"] = [_itinerary(PID_A), _itinerary(PID_B)]
-        stages["validations"] = [_violation(), _violation(), _violation(), _violation()]
+        stages["validations"] = [_retryable_violation()]
 
         result = await run_pipeline("drinks", None, NOW)
 
@@ -204,3 +228,126 @@ class TestEventOrder:
         await run_pipeline("drinks", None, NOW, emit)
 
         assert seen.index("candidates") < seen.index("phase:composing")
+
+
+class TestDroppingUnfixableStops:
+    """A stop nothing could fix is dropped, not shipped with a caveat.
+
+    Product decision (2026-08-05): category and opening-hours failures mean
+    "this is the wrong place" and "it is shut". Recommending a pizza shop for
+    a vegan dessert request is not a weaker answer than saying nothing, it is
+    a worse one. Budget and rating misses ARE compromises and still ship.
+    """
+
+    async def _run(self, stages, check: str):
+        stages["validations"] = [
+            ValidationResult(violations=[Violation(check=check, slot=0, detail="bad")])
+        ]
+        return await run_pipeline("drinks", None, NOW)
+
+    @pytest.mark.parametrize(
+        "check", ["category_compliance", "category_compliance_strict", "temporal_coherence"]
+    )
+    async def test_the_wrong_kind_of_place_or_a_closed_one_is_dropped(self, stages, check):
+        result = await self._run(stages, check)
+        assert result.itinerary.stops == []
+        assert result.caveats, "dropping a stop silently is the bug this replaces"
+        assert "left it out" in " ".join(result.caveats)
+
+    @pytest.mark.parametrize("check", ["constraints_satisfied", "rationale_stop_alignment"])
+    async def test_a_genuine_compromise_still_ships(self, stages, check):
+        # Slightly over budget, or a clumsily worded reason, is something a
+        # user would happily accept. Dropping those would turn a three-stop
+        # request into a one-stop answer over a wording miss.
+        result = await self._run(stages, check)
+        assert len(result.itinerary.stops) == 1
+
+    async def test_the_caveat_names_what_could_not_be_found(self, stages):
+        result = await self._run(stages, "category_compliance")
+        assert "drinks" in " ".join(result.caveats)
+
+    async def test_a_clean_itinerary_loses_nothing(self, stages):
+        result = await run_pipeline("drinks", None, NOW)
+        assert len(result.itinerary.stops) == 1
+        assert result.caveats == []
+
+    async def test_a_pinned_slot_is_never_dropped(self, stages, monkeypatch):
+        # The user explicitly asked to keep that place. Dropping it would
+        # overrule an instruction rather than honour it; the pinned caveat
+        # explains the problem instead.
+        pinned_spec = PlanSpec(
+            start_time=NOW,
+            constraints=UserConstraints(),
+            slots=[
+                SlotSpec(index=0, category="bar", query_text="drinks", keep_place_id=PID_A)
+            ],
+        )
+
+        async def parse_request(*_a, **_kw):
+            return pinned_spec
+
+        monkeypatch.setattr(run_module, "parse_request", parse_request)
+        result = await self._run(stages, "temporal_coherence")
+
+        assert len(result.itinerary.stops) == 1
+        assert any("kept" in c for c in result.caveats)
+
+
+class TestNarrativeMatchesTheItinerary:
+    """Prose that names a stop the itinerary does not contain is a worse lie
+    than the one dropping that stop fixed."""
+
+    async def test_a_dropped_stop_does_not_survive_in_the_narrative(self, stages):
+        stages["compositions"] = [
+            Itinerary(
+                stops=[
+                    Stop(
+                        slot=0, place_id=PID_A, name="Nobhill Pizza", rationale="Nobhill.",
+                        source="google_places", latitude=37.78, longitude=-122.41,
+                    )
+                ],
+                narrative="You can enjoy delightful treats at Nobhill Pizza.",
+            )
+        ]
+        stages["validations"] = [
+            ValidationResult(
+                violations=[Violation(check="category_compliance", slot=0, detail="wrong")]
+            )
+        ]
+
+        result = await run_pipeline("vegan dessert", None, NOW)
+
+        assert result.itinerary.stops == []
+        assert "Nobhill Pizza" not in result.itinerary.narrative
+        assert result.itinerary.narrative.strip()
+
+    async def test_an_untouched_itinerary_keeps_the_composers_prose(self, stages):
+        result = await run_pipeline("drinks", None, NOW)
+        assert result.itinerary.narrative == "An evening."
+
+
+class TestRetryIsSpentOnlyWhereItHelps:
+    async def test_a_compromise_does_not_buy_a_retry(self, stages):
+        # Slightly over budget ships either way, so a second model call would
+        # cost latency and change nothing.
+        stages["validations"] = [
+            ValidationResult(
+                violations=[Violation(check="constraints_satisfied", slot=0, detail="$$")]
+            )
+        ]
+        result = await run_pipeline("drinks", None, NOW)
+
+        assert result.llm_calls == 2
+        assert stages["compose_calls"] == 1
+
+    async def test_a_stop_about_to_be_dropped_does_buy_a_retry(self, stages):
+        # This is the case where a second opinion can still save the itinerary.
+        stages["validations"] = [
+            ValidationResult(
+                violations=[Violation(check="category_compliance", slot=0, detail="wrong")]
+            )
+        ]
+        result = await run_pipeline("drinks", None, NOW)
+
+        assert result.llm_calls == 3
+        assert stages["compose_calls"] == 2
