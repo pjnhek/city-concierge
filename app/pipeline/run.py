@@ -274,6 +274,43 @@ def _drop_unfixable_stops(
     )
 
 
+def _account_for_short_itineraries(
+    itinerary: Itinerary, spec: PlanSpec, unfilled: list[int]
+) -> tuple[Itinerary, list[str]]:
+    """Say so when a slot has no stop and nothing else has explained why.
+
+    Three things can leave a slot empty. The relaxation ladder caveats its own
+    (`slot_dropped`), and the drop rule below caveats and rewrites the prose
+    for its own. The third is the composer, and it was silent: it can omit a
+    slot outright, or name a `place_id` it was never offered, which `hydrate`
+    drops before validation ever sees it. Either way the itinerary shipped
+    short with no caveat, and the narrative -- written when the composer still
+    believed in that stop -- went on describing a venue that is not there.
+    That is the same "worse lie" the drop rule exists to prevent, reached
+    through a different door, so it gets the same answer.
+
+    Runs BEFORE the drop rule, so a stop that is about to be dropped is not
+    also reported missing here; the drop rule then rewrites the prose again
+    over its own surviving stops.
+    """
+    accounted = set(unfilled)
+    present = {stop.slot for stop in itinerary.stops}
+    missing = [
+        slot for slot in spec.slots if slot.index not in accounted and slot.index not in present
+    ]
+    if not missing:
+        return itinerary, []
+    caveats = [
+        f"I could not put together a stop for {slot.query_text!r}, so it is missing "
+        f"from this itinerary."
+        for slot in missing
+    ]
+    return (
+        itinerary.model_copy(update={"narrative": _narrative_for(itinerary.stops, caveats)}),
+        caveats,
+    )
+
+
 def _narrative_for(stops: list[Stop], drop_caveats: list[str]) -> str:
     """Plain prose for an itinerary the composer's own narrative no longer fits."""
     if not stops:
@@ -454,6 +491,10 @@ async def run_pipeline(
         itinerary, validation = best
     caveats += validation.caveats
     caveats += _pinned_slot_caveats(itinerary, spec, validation)
+    itinerary, short_caveats = _account_for_short_itineraries(
+        itinerary, spec, retrieval.unfilled_slots
+    )
+    caveats += short_caveats
     itinerary, dropped_caveats = _drop_unfixable_stops(itinerary, spec, validation)
     caveats += dropped_caveats
 

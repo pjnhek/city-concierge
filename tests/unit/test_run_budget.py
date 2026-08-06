@@ -528,3 +528,89 @@ class TestSupersededNarrativeIsSignalled:
         # text it was never sent.
         result = await run_pipeline("x", None, NOW)
         assert not result.narrative_superseded
+
+
+class TestASilentlyShortItineraryIsAccountedFor:
+    """A slot with no stop must never pass without comment.
+
+    The relaxation ladder caveats the slots it drops, and the drop rule
+    caveats and rewrites the prose for the stops it removes. The composer had
+    no such rule: it can omit a slot outright, or name a `place_id` it was
+    never offered -- which `hydrate` drops before validation ever sees it --
+    and either way the itinerary shipped short in silence with prose still
+    describing the venue that went missing. Found while triaging a cross-AI
+    review, which had not reported it.
+    """
+
+    @pytest.fixture
+    def two_slots(self, stages, monkeypatch):
+        """A plan asking for two stops, against a composition that returns one."""
+        spec = PlanSpec(
+            start_time=NOW,
+            constraints=UserConstraints(),
+            slots=[
+                SlotSpec(index=0, category="restaurant", query_text="dinner"),
+                SlotSpec(index=1, category="bar", query_text="drinks"),
+            ],
+        )
+
+        async def parse_request(*_a, **_kw):
+            return spec
+
+        monkeypatch.setattr(run_module, "parse_request", parse_request)
+        return stages
+
+    async def test_the_missing_slot_is_named_in_a_caveat(self, two_slots):
+        result = await run_pipeline("dinner and drinks", None, NOW)
+
+        assert len(result.itinerary.stops) == 1
+        assert "drinks" in " ".join(result.caveats)
+
+    async def test_the_narrative_no_longer_describes_the_stop_that_went_missing(
+        self, two_slots
+    ):
+        result = await run_pipeline("dinner and drinks", None, NOW)
+
+        assert result.itinerary.narrative != "An evening."
+        assert "Somewhere" in result.itinerary.narrative
+        assert "missing from this itinerary" in result.itinerary.narrative
+
+    async def test_the_client_is_told_to_replace_the_prose_it_rendered(
+        self, two_slots, monkeypatch
+    ):
+        """The rewrite is worthless if the browser keeps showing the old text."""
+        only = _itinerary(PID_A)
+
+        async def compose(*_a, stream_cb=None, **_kw):
+            two_slots["compose_calls"] += 1
+            if stream_cb is not None:
+                await stream_cb(only.narrative)
+            return only
+
+        monkeypatch.setattr(run_module, "compose_itinerary", compose)
+        result = await run_pipeline("dinner and drinks", None, NOW)
+
+        assert result.narrative_superseded
+
+    async def test_a_slot_the_ladder_already_explained_is_not_reported_twice(
+        self, two_slots, monkeypatch
+    ):
+        """`unfilled_slots` already earns a per-slot caveat from the ladder."""
+
+        async def retrieve(_spec):
+            return RetrievalResult(
+                candidates={0: [_candidate(PID_A)]}, unfilled_slots=[1]
+            )
+
+        monkeypatch.setattr(run_module, "retrieve_candidates", retrieve)
+        result = await run_pipeline("dinner and drinks", None, NOW)
+
+        assert not any("could not put together" in c for c in result.caveats)
+
+    async def test_a_complete_itinerary_is_left_exactly_as_composed(self, stages):
+        # One slot, one stop: nothing is missing, so the composer's own prose
+        # must survive untouched.
+        result = await run_pipeline("drinks", None, NOW)
+
+        assert result.itinerary.narrative == "An evening."
+        assert result.caveats == []
