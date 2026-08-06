@@ -340,6 +340,14 @@ class ComposedItinerary(BaseModel):
 class PlaceCard(BaseModel):
     """Frontend-facing place shape, derived from a Stop at response time."""
 
+    # Which SlotSpec this stop fills, carried through from `Stop.slot`. Added
+    # in phase 06 because `done.relaxations` keys on slot and this was the only
+    # shape the client receives, so the structured half of the honesty story
+    # (added in phase 05 precisely so nobody has to parse English) could not be
+    # joined to the stop it describes. Position is NOT a substitute: the ladder
+    # can drop a slot, after which index and slot diverge -- which is the case
+    # where knowing the slot matters most.
+    slot: int
     place_id: str
     name: str
     address: str | None = None

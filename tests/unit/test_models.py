@@ -79,14 +79,18 @@ class TestPlaceIdValidation:
 
     @pytest.mark.parametrize("model", [Stop, PlaceCard])
     def test_models_enforce_it(self, model):
+        # Every other required field is supplied, so the only thing that can
+        # fail here is the place_id format -- otherwise this passes on a
+        # missing `slot` and stops testing what it names.
+        extra = {"source": "google_places"} if model is Stop else {}
         with pytest.raises(ValidationError):
-            model(place_id="nope", name="X", rationale="because")
+            model(place_id="nope", name="X", rationale="because", slot=0, **extra)
 
     @pytest.mark.parametrize("model", [Stop, PlaceCard])
     def test_models_accept_a_valid_id(self, model):
-        # Stop requires `source` and `slot`; PlaceCard has neither field.
-        extra = {"source": "google_places", "slot": 0} if model is Stop else {}
-        instance = model(place_id=VALID_PID, name="X", rationale="because", **extra)
+        # Both require `slot`; only Stop requires `source`.
+        extra = {"source": "google_places"} if model is Stop else {}
+        instance = model(place_id=VALID_PID, name="X", rationale="because", slot=0, **extra)
         assert instance.place_id == VALID_PID
 
 
