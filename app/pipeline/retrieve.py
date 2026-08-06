@@ -351,14 +351,23 @@ def corpus_center() -> tuple[float, float] | None:
     return (float(rows[0]["lat"]), float(rows[0]["lng"]))
 
 
-# Dietary terms we can actually enforce with a column. Anything else the user
-# says (halal, kosher, gluten-free) has no column in places_raw, so it can
-# only ride the query text into the vector search. It is still protected from
-# softening by `relax.soften`, but the honest position is that we bias toward
-# it rather than guarantee it -- which is why `main` surfaces it as a caveat.
-_VEGETARIAN_TERMS: frozenset[str] = frozenset({"vegan", "vegetarian", "plant-based"})
+# Terms that bind the one dietary column places_raw has, `serves_vegetarian`.
+_VEGETARIAN_TERMS: frozenset[str] = frozenset(
+    {"vegan", "vegetarian", "plant-based", "plant based"}
+)
 
-ENFORCEABLE_DIETARY: frozenset[str] = _VEGETARIAN_TERMS
+# Terms the schema can actually GUARANTEE. Only vegetarian: it is exactly what
+# the column means.
+#
+# "vegan" is deliberately NOT in here even though it binds the same filter.
+# `serves_vegetarian` is necessary but nowhere near sufficient for vegan -- a
+# vegetarian bakery uses butter and eggs, and a live smoke run returned a
+# pizza and shawarma shop for "vegan dessert" precisely because it does serve
+# vegetarian food. Binding the filter narrows correctly; claiming the result
+# is vegan would be a promise the data cannot keep, so vegan still earns a
+# caveat. Dietary requirements are a safety issue, and "probably fine" is not
+# an answer to one.
+ENFORCEABLE_DIETARY: frozenset[str] = frozenset({"vegetarian"})
 
 
 def unenforceable_dietary(slots: list[SlotSpec]) -> list[str]:

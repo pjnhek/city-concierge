@@ -20,9 +20,15 @@ request, p50 under 6 s end to end, first SSE event under 1 s.
 
     uv run python scripts/smoke_chat.py --queries 4
 
-By default it drives the ASGI app in-process, so no server is needed and the
-numbers exclude network hops you would not have on the box anyway. Point it
-at a running server with --url to include them.
+It starts a real uvicorn server and tears it down again, rather than driving
+the ASGI app in-process. That is not incidental: httpx's in-process transport
+buffers the whole response, which made every `ttfb` come back exactly equal to
+`total` and reported a 9-second time-to-first-byte for a pipeline that really
+delivers its first frame in under a fifth of a second. A latency harness that
+cannot measure latency is worse than none, because it fails the target it
+exists to check and invites you to relax the target.
+
+Point it at an already-running server with --url to include real network hops.
 """
 
 from __future__ import annotations
@@ -31,6 +37,7 @@ import argparse
 import asyncio
 import json
 import statistics
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -165,6 +172,28 @@ def _report(outcome: Outcome) -> None:
         print(f"  FAILURE: {failure}")
 
 
+_SMOKE_PORT = 8123
+
+
+def _start_server() -> subprocess.Popen:
+    """Launch uvicorn and wait until /health answers."""
+    process = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "app.main:app",
+         "--port", str(_SMOKE_PORT), "--log-level", "warning"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    for _ in range(120):
+        try:
+            if httpx.get(f"http://127.0.0.1:{_SMOKE_PORT}/health", timeout=1).status_code == 200:
+                return process
+        except Exception:  # noqa: BLE001 - still starting
+            pass
+        time.sleep(0.25)
+    process.terminate()
+    raise RuntimeError("uvicorn did not become healthy within 30s")
+
+
 def _preflight() -> list[str]:
     """Refuse to run half-configured.
 
@@ -192,15 +221,20 @@ async def main(count: int, url: str | None) -> int:
         print("This is a DEFERRED check, not a passing one. Do not report it as green.")
         return 2
 
-    if url:
-        client_kwargs: dict[str, Any] = {"base_url": url}
-    else:
-        from app.main import app
+    server: subprocess.Popen | None = None
+    if not url:
+        # A real server, not httpx's in-process ASGI transport.
+        #
+        # ASGITransport buffers the whole response, so `ttfb` came back exactly
+        # equal to `total` on every query and the script reported a 9-second
+        # time-to-first-byte for a pipeline that really delivers its first
+        # frame in 0.19s. A latency harness that cannot measure latency is
+        # worse than none: it fails the target it was built to check, and the
+        # obvious "fix" is to relax the target.
+        url = f"http://127.0.0.1:{_SMOKE_PORT}"
+        server = _start_server()
 
-        client_kwargs = {
-            "transport": httpx.ASGITransport(app=app),
-            "base_url": "http://smoke",
-        }
+    client_kwargs: dict[str, Any] = {"base_url": url}
 
     cases = [
         ("ordinary", ORDINARY, _check_ordinary),
@@ -225,6 +259,10 @@ async def main(count: int, url: str | None) -> int:
             outcomes.append(outcome)
             if label == "ordinary":
                 previous = outcome
+
+    if server is not None:
+        server.terminate()
+        server.wait(timeout=10)
 
     totals = sorted(o.total_s for o in outcomes)
     p50 = statistics.median(totals)
