@@ -80,13 +80,28 @@ def _build_family_keywords() -> dict[str, frozenset[str]]:
 
 _FAMILY_KEYWORDS: dict[str, frozenset[str]] = _build_family_keywords()
 
+# CUISINE words only. Every key here names something the family table cannot
+# express -- "omakase" and "ramen" are not families, they are dishes -- which
+# is the whole reason the strict check exists.
+#
+# "dessert" used to be a key, and it is the one word in this table that is ALSO
+# a family name. That duplication was the same defect as `category_matches`'s,
+# through a narrower door: `_PRIMARY_TYPE_FAMILIES["dessert"]` has ten
+# primary_types and retrieval offers all of them, while the entry here listed
+# three -- so a dessert slot filled with a Donut Shop, Tea House, Chocolate
+# Shop or Cafe failed strictly, and `category_compliance_strict` is in
+# DROP_ON_VIOLATION, so the stop was deleted. It is also the only key in this
+# table `parse` can ever produce: `SlotCategory` is
+# restaurant|bar|cafe|dessert|attraction|other, and none of the cuisine words
+# below appear in it. So in production this table's entire effect WAS that
+# defect. Removed; "dessert" now falls through to the family rule, which is
+# what the other three families already do.
 _STRICT_TYPE_KEYWORDS: dict[str, frozenset[str]] = {
     "omakase": frozenset({"Sushi Restaurant", "Japanese Restaurant", "Fine Dining Restaurant"}),
     "sushi": frozenset({"Sushi Restaurant", "Japanese Restaurant"}),
     "ramen": frozenset({"Ramen Restaurant", "Japanese Restaurant"}),
     "tacos": frozenset({"Mexican Restaurant", "Restaurant"}),
     "cocktails": frozenset({"Cocktail Bar", "Bar"}),
-    "dessert": frozenset({"Dessert Shop", "Bakery", "Ice Cream Shop"}),
 }
 
 

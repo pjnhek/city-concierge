@@ -647,6 +647,38 @@ class TestCategoryComplianceMatchesTheRetrievalFilter:
         result = validate(it, _spec(n=1), candidates)
         assert "category_compliance" not in _checks(result.violations)
 
+    def test_no_strict_keyword_may_also_be_a_family_name(self):
+        """The invariant that stops this recurring.
+
+        `_STRICT_TYPE_KEYWORDS` exists for words the family table CANNOT
+        express -- "omakase" is a dish, not a family. A key that is also a
+        family name gives one request two different answers from two
+        hand-maintained lists, which is exactly how "dessert" ended up meaning
+        ten types to retrieval and three to the strict check.
+        """
+        from app.pipeline.filters import _PRIMARY_TYPE_FAMILIES
+        from app.pipeline.validate import _STRICT_TYPE_KEYWORDS
+
+        overlap = set(_STRICT_TYPE_KEYWORDS) & set(_PRIMARY_TYPE_FAMILIES)
+        assert not overlap, (
+            f"{sorted(overlap)} is both a strict keyword and a family; the two lists "
+            "will disagree and category_compliance_strict drops the stop when they do"
+        )
+
+    def test_a_dessert_slot_accepts_the_whole_dessert_family_strictly_too(self, db_ok):
+        # A Donut Shop is in `_PRIMARY_TYPE_FAMILIES["dessert"]`, so retrieval
+        # offers it for a dessert slot. The old strict entry listed three
+        # types and this was not one of them, so the stop was DROPPED --
+        # category_compliance_strict is in DROP_ON_VIOLATION too.
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["dessert"]),
+            stops=[_stop(PID_A, 0, primary_type="Donut Shop", types=["donut_shop"])],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance_strict" not in _checks(result.violations)
+        assert "category_compliance" not in _checks(result.violations)
+
     def test_the_strict_check_is_unaffected_and_still_holds_the_cuisine_line(self, db_ok):
         # Widening the family check must not widen the cuisine check with it,
         # or "omakase" would accept any restaurant.
