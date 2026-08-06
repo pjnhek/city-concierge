@@ -48,8 +48,24 @@ describe('formatDay', () => {
     expect(formatDay('2026-08-12T19:00:00-07:00')).toBe('Wed Aug 12')
   })
 
+  it('names the day of a naive timestamp as written', () => {
+    // Found by a cross-AI review. Appending Z and converting to Pacific walked
+    // an early-morning wall time back a day, so the masthead said Tue Aug 11
+    // over door times that said Wed. A dateline that disagrees with the times
+    // printed under it is worse than no dateline.
+    expect(formatDay('2026-08-12T00:15:00')).toBe('Wed Aug 12')
+    expect(formatDay('2026-08-12T23:45:00')).toBe('Wed Aug 12')
+  })
+
+  it('agrees with formatArrival about which day a naive timestamp is on', () => {
+    // The two are printed within a few centimetres of each other.
+    expect(formatArrival('2026-08-12T00:15:00')).toBe('12:15 AM')
+    expect(formatDay('2026-08-12T00:15:00')).toBe('Wed Aug 12')
+  })
+
   it('returns null when there is no date to name', () => {
     expect(formatDay(null)).toBeNull()
+    expect(formatDay('not a date')).toBeNull()
   })
 })
 

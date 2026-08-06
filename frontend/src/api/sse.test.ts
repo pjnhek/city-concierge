@@ -41,6 +41,34 @@ describe('parseSseFrames', () => {
     expect(await collect(['event: done\r\ndata: {}\r\n\r\n'])).toEqual([{ event: 'done', data: '{}' }])
   })
 
+  // Found by a cross-AI review, and the CRLF test above passes straight over
+  // it: normalising a trailing CR before the matching LF has arrived turns one
+  // line terminator into two, which reads as a blank line, which ends the
+  // frame. The `event:` line is emitted with no data and dropped, and its
+  // payload becomes a separate anonymous event -- so the phase is lost.
+  it('does not split a frame when a CRLF pair straddles a chunk boundary', async () => {
+    expect(await collect(['event: phase\r', '\ndata: {"phase":"parsing"}\r\n\r\n'])).toEqual([
+      { event: 'phase', data: '{"phase":"parsing"}' },
+    ])
+  })
+
+  it('still treats a lone CR as a terminator when no LF follows it', async () => {
+    // Legal per the spec, and the reason the fix cannot simply drop trailing CRs.
+    expect(await collect(['event: phase\r', 'data: {}\r\r'])).toEqual([{ event: 'phase', data: '{}' }])
+  })
+
+  it('survives every chunk boundary in a CRLF stream', async () => {
+    const wire = 'event: phase\r\ndata: {"a":1}\r\n\r\nevent: done\r\ndata: {"b":2}\r\n\r\n'
+    for (let size = 1; size <= wire.length; size += 1) {
+      const chunks: string[] = []
+      for (let i = 0; i < wire.length; i += size) chunks.push(wire.slice(i, i + size))
+      expect(await collect(chunks), `chunk size ${size}`).toEqual([
+        { event: 'phase', data: '{"a":1}' },
+        { event: 'done', data: '{"b":2}' },
+      ])
+    }
+  })
+
   it('strips exactly one leading space after the colon, per the SSE spec', async () => {
     // Two spaces means the payload genuinely starts with one. JSON tolerates
     // it, but a parser that trims freely would also silently eat significant

@@ -24,21 +24,33 @@ Use Tailwind for v2 (utility CSS beats 15 inline-style objects for regenerated U
 
 ## Tasks
 
-- [ ] **1.** Scaffold `frontend/` (Vite react-ts template), Tailwind, vitest +
-  testing-library. Commit.
-- [ ] **2.** `src/api/chat.ts` SSE client + `streamReducer` — TDD with a fake
+- [x] **1.** Scaffold `frontend/` (Vite react-ts template), Tailwind, vitest +
+  testing-library. Commit. *(Vite 8, React 19, Tailwind v4 via `@tailwindcss/vite`,
+  vitest 4, eslint 10. TypeScript pinned to 5.9 rather than 7: `typescript-eslint`
+  declares `typescript <6.1.0`.)*
+- [x] **2.** `src/api/chat.ts` SSE client + `streamReducer` — TDD with a fake
   `ReadableStream` fixture replaying a full event sequence (incl. mid-stream `error`).
-  This is the highest-risk module; do it first.
-- [ ] **3.** Chat panel: streamed narrative rendering (append `delta` events), phase
-  indicator ("finding spots…" per `phase` event) instead of a dead spinner.
+  This is the highest-risk module; do it first. *(Split into `sse.ts` framing +
+  `chat.ts` transport. 47 tests. The abort test found a real gap: nothing
+  interrupted a pending `read()`, so cancellation depended on the transport tearing
+  the body down.)*
+- [x] **3.** Chat panel: streamed narrative rendering (append `delta` events), phase
+  indicator ("finding spots…" per `phase` event) instead of a dead spinner. *(Plus
+  per-slot candidate counts, and the `narrative_replaced` correction slip.)*
 - [ ] **4.** Map: pins from `candidates` events (dim), solidify to numbered stops on
   `itinerary`; route via Directions renderer. Keep-alive the v1 no-key fallback.
-- [ ] **5.** Itinerary panel: stop cards (name, time, rationale, booking link), caveats
-  from `done`.
-- [ ] **6.** Multi-turn: round-trip `conversation_state` from `done` into the next request
-  (opaque, one `useRef` — same discipline as v1).
-- [ ] **7.** Polish pass with the design skill; empty/error/loading states for every
-  region. PR.
+- [x] **5.** Itinerary panel: stop cards (name, time, rationale, booking link), caveats
+  from `done`. *(Caveats are a pinned small-print block with a count; relaxations are
+  badged per stop by joining on `slot`, which required adding `slot` to `PlaceCard`.)*
+- [x] **6.** Multi-turn: round-trip `conversation_state` from `done` into the next request
+  (opaque, one `useRef` — same discipline as v1). *(Held by reference in the reducer and
+  read through an effect-synced ref; writing a ref during render is unsafe under
+  concurrent rendering and eslint's react-hooks v7 rules reject it.)*
+- [x] **7.** Polish pass with the design skill; empty/error/loading states for every
+  region. PR. *(Direction "THE BILL", contract in `App.tsx`'s header, system in
+  `DESIGN.md`. Running it live found three defects: a contrast floor breach on every
+  muted label, the small print covering the itinerary at nine caveats, and a duplicate
+  dietary caveat in the backend.)*
 
 ## Verification
 

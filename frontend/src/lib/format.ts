@@ -29,6 +29,16 @@ const DAY_FORMAT = new Intl.DateTimeFormat('en-US', {
   timeZone: VENUE_ZONE,
 })
 
+// For a naive timestamp, where the calendar date written in the string IS the
+// date and there is no instant to convert. Pinned to UTC so the anchor built
+// from those Y-M-D numbers is read back unshifted.
+const DAY_FORMAT_LITERAL = new Intl.DateTimeFormat('en-US', {
+  weekday: 'short',
+  month: 'short',
+  day: 'numeric',
+  timeZone: 'UTC',
+})
+
 /**
  * ICU emits a narrow no-break space (U+202F) before AM/PM in recent versions and
  * a plain space in older ones. Normalising means the layout and the tests do not
@@ -62,16 +72,36 @@ export function formatArrival(iso: string | null | undefined): string | null {
   return normalizeSpaces(TIME_FORMAT.format(date))
 }
 
-/** "Wed Aug 12". */
+/**
+ * "Wed Aug 12".
+ *
+ * A naive timestamp is read the same way `formatArrival` reads it -- as the
+ * date written in the string. Appending Z and converting to Pacific walked an
+ * early-morning wall time back a day, so the masthead printed "Tue Aug 11"
+ * above door times that said Wednesday. The two are rendered a few centimetres
+ * apart, and a dateline that disagrees with the times under it is worse than
+ * no dateline at all. Found by a cross-AI review.
+ */
 export function formatDay(iso: string | null | undefined): string | null {
   if (!iso) return null
   const trimmed = iso.trim()
-  const date = new Date(HAS_ZONE.test(trimmed) ? trimmed : `${trimmed}Z`)
-  if (Number.isNaN(date.getTime())) return null
+
   // ICU punctuates this as "Wed, Aug 12". A dateline on a bill is not
-  // punctuated, and the comma is the kind of detail that reads as sloppy at
-  // display size.
-  return normalizeSpaces(DAY_FORMAT.format(date)).replace(',', '')
+  // punctuated, and the comma reads as sloppy at display size.
+  const render = (date: Date, format: Intl.DateTimeFormat): string =>
+    normalizeSpaces(format.format(date)).replace(',', '')
+
+  if (HAS_ZONE.test(trimmed)) {
+    const date = new Date(trimmed)
+    if (Number.isNaN(date.getTime())) return null
+    return render(date, DAY_FORMAT)
+  }
+
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed)
+  if (!match) return null
+  const anchor = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])))
+  if (Number.isNaN(anchor.getTime())) return null
+  return render(anchor, DAY_FORMAT_LITERAL)
 }
 
 function to12Hour(hour: number, minute: number): string | null {

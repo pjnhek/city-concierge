@@ -17,6 +17,8 @@ import pytest
 
 from app.pipeline import retrieve
 from app.pipeline.filters import SearchFilters
+from app.pipeline.models import SlotSpec
+from app.pipeline.relax import normalise_terms
 from app.pipeline.retrieve import (
     _VIEW_FOR_TABLE,
     ALLOWED_EMBEDDING_TABLES,
@@ -29,8 +31,6 @@ from app.pipeline.retrieve import (
     semantic_search,
     unenforceable_dietary,
 )
-from app.pipeline.models import SlotSpec
-from app.pipeline.relax import normalise_terms
 
 # --- contract test for the view mapping ------------------------------------
 

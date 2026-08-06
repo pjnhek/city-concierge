@@ -49,26 +49,64 @@ export async function* parseSseFrames(
   // one.
   const decoder = new TextDecoder()
   let buffer = ''
+  // A chunk that ends in CR is ambiguous: the CR is either a terminator on its
+  // own or the first half of a CRLF whose LF is in the next chunk. It cannot be
+  // normalized until the next read decides. Normalizing it immediately turned
+  // one terminator into two, which reads as a blank line, which ends the frame
+  // early -- so a `phase` frame split at exactly that byte lost its event name
+  // and its payload arrived as a separate anonymous event. Found by a cross-AI
+  // review; the original CRLF test passed straight over it because it delivered
+  // the whole frame in one chunk.
+  let pendingCr = false
+
+  /** Yield every complete frame sitting in the buffer. */
+  function* drain(): Generator<SseFrame, void, undefined> {
+    let separator = buffer.indexOf('\n\n')
+    while (separator !== -1) {
+      const raw = buffer.slice(0, separator)
+      buffer = buffer.slice(separator + 2)
+      const frame = parseFrame(raw)
+      if (frame) yield frame
+      separator = buffer.indexOf('\n\n')
+    }
+  }
 
   try {
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-
-      // Normalize line endings once, here, so the frame splitter and the field
-      // splitter below only ever see "\n". The spec permits CRLF, LF and a
-      // lone CR as line terminators.
-      buffer = buffer.replace(/\r\n|\r/g, '\n')
-
-      let separator = buffer.indexOf('\n\n')
-      while (separator !== -1) {
-        const raw = buffer.slice(0, separator)
-        buffer = buffer.slice(separator + 2)
-        const frame = parseFrame(raw)
-        if (frame) yield frame
-        separator = buffer.indexOf('\n\n')
+      if (done) {
+        // Nothing is coming to pair with a CR held back from the last chunk,
+        // so it was a terminator on its own after all. Resolving it can
+        // complete the final frame, which is why this drains rather than just
+        // breaking.
+        if (pendingCr) {
+          pendingCr = false
+          buffer += '\n'
+          yield* drain()
+        }
+        break
       }
+
+      let text = decoder.decode(value, { stream: true })
+
+      if (pendingCr) {
+        // The held-back CR terminates a line either way. It only swallows the
+        // LF that follows it when the two together are one CRLF pair.
+        buffer += '\n'
+        if (text.startsWith('\n')) text = text.slice(1)
+        pendingCr = false
+      }
+      if (text.endsWith('\r')) {
+        pendingCr = true
+        text = text.slice(0, -1)
+      }
+
+      // Everything unambiguous is normalized once, here, so the frame splitter
+      // and the field splitter below only ever see "\n". The spec permits CRLF,
+      // LF and a lone CR as line terminators.
+      buffer += text.replace(/\r\n|\r/g, '\n')
+
+      yield* drain()
     }
   } finally {
     signal?.removeEventListener('abort', cancelOnAbort)

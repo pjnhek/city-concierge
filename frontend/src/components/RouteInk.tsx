@@ -68,12 +68,17 @@ export function RouteInk({ stops, onSummary }: RouteInkProps) {
       fallbackRef.current = null
     }
 
-    if (points.length < 2) {
-      rendererRef.current?.setMap(null)
-      clearFallback()
-      onSummary(null)
-      return
-    }
+    // Detach whatever is currently drawn BEFORE asking for the new route.
+    // Without this the map spent the length of a Directions round-trip showing
+    // the NEW numbered stops joined by the OLD plan's line -- and if the new
+    // request never called back, that line stayed there for good. Found by a
+    // cross-AI review. The cached path re-attaches synchronously below, so
+    // there is nothing to see; only the in-flight case is affected.
+    rendererRef.current?.setMap(null)
+    clearFallback()
+    onSummary(null)
+
+    if (points.length < 2) return
 
     serviceRef.current ??= new window.google.maps.DirectionsService()
     rendererRef.current ??= new window.google.maps.DirectionsRenderer({
@@ -81,13 +86,10 @@ export function RouteInk({ stops, onSummary }: RouteInkProps) {
       preserveViewport: true,
       polylineOptions: { strokeColor: INK_HOT, strokeWeight: 5, strokeOpacity: 0.95 },
     })
-    // Re-assert every run. See the note at the top of the file.
-    if (rendererRef.current.getMap() !== map) rendererRef.current.setMap(map)
 
     let cancelled = false
 
     const drawStraightLine = (): void => {
-      rendererRef.current?.setMap(null)
       clearFallback()
       fallbackRef.current = new window.google.maps.Polyline({
         path: points,
@@ -107,6 +109,10 @@ export function RouteInk({ stops, onSummary }: RouteInkProps) {
 
     const render = (result: google.maps.DirectionsResult): void => {
       clearFallback()
+      // Re-attaching here rather than at construction is the point of the
+      // detach above, and it doubles as v1's lesson: a renderer bound only
+      // once ends up orphaned -- drawing onto no map, polyline invisible --
+      // the moment its ref outlives its map association. setMap is idempotent.
       if (rendererRef.current?.getMap() !== map) rendererRef.current?.setMap(map)
       rendererRef.current?.setDirections(result)
       const legs = result.routes[0]?.legs ?? []
