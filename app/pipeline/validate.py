@@ -391,32 +391,48 @@ def constraints_satisfied(
 
 
 def _category_score(itinerary: Itinerary, *, strict: bool) -> float | None:
-    """Positional per-slot category score, shared by both scorers.
+    """Per-slot category score, shared by both offline scorers.
 
-    A slot whose requested category cannot be interpreted is SKIPPED, exactly
-    as `category_mismatched_slots` skips it. The runtime guard was given that
-    rule when "ramen" turned out to produce a permanent false violation
-    `repair` could never clear; these two offline scorers kept the old one, so
-    every `attraction` or `other` slot scored as a mismatch -- and those are
-    two of the six categories `parse` can emit. Live, "an art museum tomorrow
-    afternoon, then get coffee" returned the Asian Art Museum followed by a
-    coffee shop, a flawless answer, and scored 0.5 on both.
+    Indexed by `stop.slot`, NOT by position. They are the same thing until the
+    relaxation ladder drops a slot, after which a positional read compares a
+    surviving stop against the DROPPED slot's request: a two-slot request whose
+    slot 0 was dropped scored 0.0 -- a total category failure -- for an
+    itinerary whose one bar sits correctly in slot 1, and which
+    `category_mismatched_slots` passes cleanly. That is the same defect the
+    runtime guard was fixed for in phase 04; these two kept the old reading,
+    and phase 05 made them load-bearing by gating the e2e layer on them.
 
-    Length mismatches still dilute the score: `denom` counts every slot AND
-    every stop, so the pipeline cannot game it by over- or under-committing.
-    Only positions inside the overlap can be skipped as uninterpretable.
+    A slot whose requested category cannot be interpreted is SKIPPED, again as
+    the guard skips it. `attraction` and `other` name no family and are two of
+    the six categories `parse` can emit, so without this "an art museum
+    tomorrow afternoon, then get coffee" -- the Asian Art Museum followed by a
+    coffee shop -- scored 0.5 on both scorers.
+
+    Length mismatches still dilute: the denominator counts every requested slot
+    AND every committed stop, so the pipeline cannot game the score by over- or
+    under-committing. Abstains only when NOTHING was measurable, because a
+    score computed over no evidence is not a clean sheet.
     """
     requested = itinerary.constraints.requested_primary_types
     if not requested:
         return 1.0
     rule = category_matches_strict if strict else category_matches
-    overlap = min(len(requested), len(itinerary.stops))
-    denom = max(len(requested), len(itinerary.stops))
-    scored = [i for i in range(overlap) if _is_interpretable(requested[i], strict=strict)]
-    if not scored:
+    measured = 0
+    matches = 0
+    unreadable = 0
+    for stop in itinerary.stops:
+        if not 0 <= stop.slot < len(requested):
+            continue  # `slot_in_spec` reports this; do not blame it twice
+        want = requested[stop.slot]
+        if not _is_interpretable(want, strict=strict):
+            unreadable += 1
+            continue
+        measured += 1
+        if rule(want, stop):
+            matches += 1
+    if measured == 0:
         return None
-    matches = sum(1 for i in scored if rule(requested[i], itinerary.stops[i]))
-    return (matches + (overlap - len(scored))) / denom
+    return (matches + unreadable) / max(len(requested), len(itinerary.stops))
 
 
 def category_compliance(itinerary: Itinerary) -> float | None:

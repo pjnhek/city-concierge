@@ -81,6 +81,7 @@ def _stop(
     name: str | None = None,
     rationale: str = "",
     primary_type: str | None = None,
+    types: list[str] | None = None,
     slot: int = 0,
 ) -> Stop:
     return Stop(
@@ -92,6 +93,7 @@ def _stop(
         latitude=lat,
         longitude=lng,
         primary_type=primary_type,
+        types=types or [],
         slot=slot,
     )
 
@@ -632,14 +634,47 @@ def test_category_compliance_strict_within_family_drift_returns_zero() -> None:
 
 
 def test_category_compliance_strict_multi_slot_all_match() -> None:
+    # `slot` is set explicitly here, and it matters. The scorers index
+    # `requested_primary_types` by `stop.slot` rather than by position, as
+    # `category_mismatched_slots` already did -- the two are the same until the
+    # ladder drops a slot, after which a positional read scores a surviving
+    # stop against the DROPPED slot's request. This test used to leave both
+    # stops at the default slot=0, which no itinerary can actually contain
+    # (`hydrate` keys by slot and drops duplicates), and it passed only because
+    # the scorer was reading positions.
     itinerary = Itinerary(
         constraints=UserConstraints(requested_primary_types=["omakase", "cocktails"]),
         stops=[
-            _stop("ChIJtest_p1_aaaaaaaa", primary_type="Sushi Restaurant"),
-            _stop("ChIJtest_p2_aaaaaaaa", primary_type="Cocktail Bar"),
+            _stop("ChIJtest_p1_aaaaaaaa", primary_type="Sushi Restaurant", slot=0),
+            _stop("ChIJtest_p2_aaaaaaaa", primary_type="Cocktail Bar", slot=1),
         ],
     )
     assert validate.category_compliance_strict(itinerary) == 1.0
+
+
+def test_category_scoring_follows_the_slot_not_the_position() -> None:
+    """A two-slot request whose slot 0 was dropped by the ladder.
+
+    The surviving bar sits correctly in slot 1. Read positionally, it was
+    compared against slot 0's "restaurant" and both scorers returned 0.0 -- a
+    total category failure for an itinerary `category_mismatched_slots` passes
+    cleanly. The missing stop is `stop_count_satisfied`'s to report, and the
+    remaining 0.5 here is the length dilution, not a category fault.
+    """
+    itinerary = Itinerary(
+        constraints=UserConstraints(requested_primary_types=["restaurant", "bar"]),
+        stops=[
+            _stop(
+                "ChIJtest_p2_aaaaaaaa",
+                primary_type="Cocktail Bar",
+                types=["bar", "cocktail_bar"],
+                slot=1,
+            )
+        ],
+    )
+    assert validate.category_mismatched_slots(itinerary) == []
+    assert validate.category_compliance(itinerary) == pytest.approx(0.5)
+    assert validate.category_compliance_strict(itinerary) == pytest.approx(0.5)
 
 
 def test_category_compliance_strict_falls_back_to_family_on_unmapped_keyword() -> None:
