@@ -150,6 +150,25 @@ don't re-litigate. Keep it to one line per decision.
   exactly why the corpus offered a pizza shop for "vegan dessert". Only `vegetarian` is
   claimed as enforceable. halal, kosher and gluten-free have no column at all.
 
+- 2026-08-05 (phase 04): **SECOND cross-AI review**, scoped to the ~475-line delta the first
+  pass never saw (the drop rule, the deterministic narrative rewrite, the retry gate, the
+  timezone fix, the model swap). Five findings, all real, all fixed. The serious one:
+  `temporal_coherence` was emitted as ONE itinerary-wide violation with `slot=None`, and both
+  `repair` and the drop rule skip slotless violations -- so a closed venue could never be
+  substituted and never be dropped, which is most of what those two exist for. The drop rule
+  was half-broken from the moment it shipped. Violations are now attributed per stop via
+  `closed_at_arrival`, verified against a real closed venue in the corpus. Also: the narrowed
+  retry gate silently shipped short itineraries (`stop_count_satisfied` is unrepairable but
+  very much retryable, so it joins `RETRY_WORTH_IT`); `detect_dietary` read "non-vegetarian" as
+  a requirement FOR vegetarian; and the smoke harness leaked its uvicorn on the failure path,
+  so the next run would have benchmarked the stale server while reporting it as current.
+  It independently found the stale-arrival-chain bug after a drop, which I had found and fixed
+  an hour earlier -- the one case where the two passes agreed.
+
+  **Worth keeping: a second review of the delta was worth as much as the first.** Every one of
+  those five is in code written to FIX the first review, which is exactly where confidence is
+  highest and attention lowest.
+
 - 2026-08-05 (phase 04): **Cross-AI review** (codex, bugs-only, against the phase-04 diff)
   returned 8 findings. Six confirmed and fixed, one already fixed before it landed, one
   rejected on evidence. The most serious was real and in the safety path: `relax.soften`

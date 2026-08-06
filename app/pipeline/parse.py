@@ -164,7 +164,24 @@ def detect_dietary(message: str) -> list[str]:
     never infers a requirement from a cuisine.
     """
     haystack = " " + re.sub(r"[^a-z0-9]+", " ", message.lower()).strip() + " "
-    return [term for term in DIETARY_TERMS if f" {term} " in haystack]
+    found: list[str] = []
+    for term in DIETARY_TERMS:
+        position = haystack.find(f" {term} ")
+        if position == -1:
+            continue
+        # "non-vegetarian" normalises to "non vegetarian", which contains the
+        # word "vegetarian" and used to register as a REQUIREMENT for it --
+        # binding serves_vegetarian and caveating about a constraint that is
+        # the opposite of what was asked. Found by a cross-AI review.
+        preceding = haystack[:position].split()
+        if preceding and preceding[-1] in _DIETARY_NEGATIONS:
+            _log.info("ignoring negated dietary term %r in request", term)
+            continue
+        found.append(term)
+    return found
+
+
+_DIETARY_NEGATIONS: frozenset[str] = frozenset({"non", "not", "no", "anti", "without"})
 
 
 def _walking_budget_m(minutes: int | None) -> int | None:

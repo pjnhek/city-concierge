@@ -556,3 +556,39 @@ class TestNowIsRenderedInCityTime:
 
         local = datetime(2026, 8, 5, 19, 58, tzinfo=CITY_TZ)
         assert "19:58" in render_parse_user_prompt("dinner", None, local)
+
+
+class TestDietaryNegation:
+    """Regression: "non-vegetarian" registered as a requirement FOR vegetarian.
+
+    It normalises to "non vegetarian", which contains the whole word
+    "vegetarian", so the scanner bound `serves_vegetarian=True` and caveated
+    about a constraint that is the opposite of what was asked. Found by a
+    cross-AI review.
+    """
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "find a non-vegetarian dinner",
+            "somewhere not vegan please",
+            "no gluten free nonsense, just steak",
+            "anti vegan steakhouse",
+            "dinner without vegan options",
+        ],
+    )
+    def test_a_negated_term_is_not_a_requirement(self, message):
+        assert parse.detect_dietary(message) == []
+
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            ("a vegan dinner", ["vegan"]),
+            ("gluten free bakery", ["gluten free"]),
+            ("halal dinner tonight", ["halal"]),
+            ("vegetarian and gluten-free", ["vegetarian", "gluten free"]),
+        ],
+    )
+    def test_a_real_requirement_is_still_found(self, message, expected):
+        # The negation guard must not turn the detector off.
+        assert parse.detect_dietary(message) == expected

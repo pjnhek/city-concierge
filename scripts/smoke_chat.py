@@ -244,25 +244,33 @@ async def main(count: int, url: str | None) -> int:
     ][:count]
 
     outcomes: list[Outcome] = []
-    async with httpx.AsyncClient(**client_kwargs) as client:
-        previous: Outcome | None = None
-        for label, message, check in cases:
-            state = previous.state if label == "refinement" and previous else None
-            outcome = await _run_sse(client, message, state)
-            outcome.label = label
-            outcome.llm_calls = await _llm_calls(client, message, state)
-            if check is not None:
-                check(outcome)
-            if label == "refinement" and previous is not None:
-                _check_refinement(outcome, previous)
-            _report(outcome)
-            outcomes.append(outcome)
-            if label == "ordinary":
-                previous = outcome
-
-    if server is not None:
-        server.terminate()
-        server.wait(timeout=10)
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            previous: Outcome | None = None
+            for label, message, check in cases:
+                state = previous.state if label == "refinement" and previous else None
+                outcome = await _run_sse(client, message, state)
+                outcome.label = label
+                outcome.llm_calls = await _llm_calls(client, message, state)
+                if check is not None:
+                    check(outcome)
+                if label == "refinement" and previous is not None:
+                    _check_refinement(outcome, previous)
+                _report(outcome)
+                outcomes.append(outcome)
+                if label == "ordinary":
+                    previous = outcome
+    finally:
+        # Tear the server down even when a request raised. A leaked uvicorn
+        # stays bound to the port, so the NEXT run's health probe finds the
+        # STALE server and benchmarks the previous version of the code while
+        # reporting it as the current one. Found by a cross-AI review.
+        if server is not None:
+            server.terminate()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
 
     totals = sorted(o.total_s for o in outcomes)
     p50 = statistics.median(totals)

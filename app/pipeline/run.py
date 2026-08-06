@@ -208,6 +208,15 @@ DROP_ON_VIOLATION: frozenset[str] = frozenset(
 )
 
 
+# What a second composition can plausibly fix. Everything in DROP_ON_VIOLATION
+# qualifies, because the alternative is losing the stop. `stop_count_satisfied`
+# is here too and is NOT droppable: it means the composer simply omitted a slot
+# that had candidates, which `repair` cannot fix (it substitutes, it cannot
+# add) but a retry very much can. Leaving it out shipped a silently short
+# itinerary for "dinner then drinks". Found by a cross-AI review.
+RETRY_WORTH_IT: frozenset[str] = DROP_ON_VIOLATION | {"stop_count_satisfied"}
+
+
 def _drop_unfixable_stops(
     itinerary: Itinerary, spec: PlanSpec, validation: ValidationResult
 ) -> tuple[Itinerary, list[str]]:
@@ -234,7 +243,17 @@ def _drop_unfixable_stops(
             f"I could not find anywhere for {asked_for!r} that actually fits, so I left "
             f"it out rather than suggest somewhere unsuitable."
         )
-    kept = [stop for stop in itinerary.stops if stop.slot not in doomed]
+    # Re-seed the chain. The arrival times were computed for the ORIGINAL stop
+    # list, so they still carry the dwell time and the walk to places that are
+    # no longer in the itinerary: dropping the middle of three stops left the
+    # last one claiming 21:05 when the visitor really arrives around 20:05,
+    # and dropping the FIRST stop pushed the whole evening an hour past the
+    # start time the user asked for. `retime` does not rescue either case --
+    # it preserves `stops[0].arrival_time` by contract, and it bails entirely
+    # when fewer than two stops have coordinates.
+    kept = seed_arrival_times(
+        [stop for stop in itinerary.stops if stop.slot not in doomed], spec.start_time
+    )
     # The narrative was written when those stops were still in the itinerary,
     # so it describes places that are no longer there. Leaving it would be a
     # worse lie than the one dropping them fixed: prose recommending a venue
@@ -402,7 +421,7 @@ async def run_pipeline(
         # user nothing but latency. Retry only when a stop is otherwise going
         # to be dropped, which is the case where a second opinion can still
         # save the itinerary.
-        if not any(v.check in DROP_ON_VIOLATION for v in validation.violations):
+        if not any(v.check in RETRY_WORTH_IT for v in validation.violations):
             break
         if attempt + 1 < MAX_COMPOSE_ATTEMPTS:
             extra_instructions = _retry_instructions(validation)

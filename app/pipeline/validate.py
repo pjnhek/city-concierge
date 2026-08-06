@@ -765,7 +765,28 @@ def validate(
             unverified.append(name)
             caveats.append(_UNVERIFIED_CAVEAT[name])
             continue
-        if score is not None and score < CRITIQUE_THRESHOLDS[name]:
-            violations.append(Violation(check=name, detail=f"score {score:.2f} below threshold"))
+        if score is None or score >= CRITIQUE_THRESHOLDS[name]:
+            continue
+        if name == "temporal_coherence":
+            # Attribute it to the stops that are actually shut. Without this
+            # the violation carries slot=None, and BOTH `repair` and the
+            # drop rule skip slotless violations -- so a closed venue could
+            # never be substituted and could never be dropped, which is most
+            # of what those two exist for. Found by a cross-AI review.
+            try:
+                shut = closed_at_arrival(itinerary.stops)
+            except Exception:  # noqa: BLE001 - fall back to the itinerary-wide form
+                shut = []
+            if shut:
+                violations.extend(
+                    Violation(
+                        check=name,
+                        slot=stop.slot,
+                        detail=f"{stop.name} is closed at {stop.arrival_time:%H:%M}",
+                    )
+                    for stop in shut
+                )
+                continue
+        violations.append(Violation(check=name, detail=f"score {score:.2f} below threshold"))
 
     return ValidationResult(violations=violations, caveats=caveats, unverified_checks=unverified)

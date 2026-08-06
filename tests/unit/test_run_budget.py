@@ -351,3 +351,86 @@ class TestRetryIsSpentOnlyWhereItHelps:
 
         assert result.llm_calls == 3
         assert stages["compose_calls"] == 2
+
+
+class TestArrivalTimesAfterADrop:
+    """Dropping a stop must re-chain the ones that remain.
+
+    The times were seeded for the ORIGINAL stop list, so they carry the dwell
+    time and the walk to places that are no longer in the itinerary. `retime`
+    does not rescue this: it preserves `stops[0].arrival_time` by contract and
+    bails entirely when fewer than two stops have coordinates.
+    """
+
+    def _three_slot_spec(self) -> PlanSpec:
+        return PlanSpec(
+            start_time=NOW,
+            constraints=UserConstraints(),
+            slots=[
+                SlotSpec(index=i, category="restaurant", query_text=f"q{i}") for i in range(3)
+            ],
+        )
+
+    def _three_stops(self) -> Itinerary:
+        return Itinerary(
+            stops=[
+                Stop(
+                    slot=i, place_id=f"ChIJ{'abc'[i] * 22}", name=f"Stop{i}",
+                    rationale=f"Stop{i} is good.", source="google_places",
+                    latitude=37.78 + i * 0.002, longitude=-122.41, planned_duration_min=60,
+                )
+                for i in range(3)
+            ],
+            narrative="Stop0 then Stop1 then Stop2.",
+        )
+
+    async def _drop(self, stages, monkeypatch, slot: int):
+        spec = self._three_slot_spec()
+
+        async def parse_request(*_a, **_kw):
+            return spec
+
+        monkeypatch.setattr(run_module, "parse_request", parse_request)
+        stages["compositions"] = [self._three_stops()]
+        stages["validations"] = [
+            ValidationResult(
+                violations=[Violation(check="category_compliance", slot=slot, detail="wrong")]
+            )
+        ]
+        return await run_pipeline("x", None, NOW)
+
+    async def test_dropping_the_first_stop_starts_the_evening_when_asked(
+        self, stages, monkeypatch
+    ):
+        # The user asked to start at NOW. With stop 0 gone, the evening begins
+        # at the next surviving stop -- it must not begin an hour late because
+        # of a dwell at a place that is not in the itinerary.
+        result = await self._drop(stages, monkeypatch, 0)
+        assert [s.slot for s in result.itinerary.stops] == [1, 2]
+        assert result.itinerary.stops[0].arrival_time == NOW
+
+    async def test_dropping_a_middle_stop_pulls_the_later_ones_earlier(
+        self, stages, monkeypatch
+    ):
+        # Stop 2 used to inherit stop 1's 60-minute dwell plus the walk to it.
+        # With stop 1 gone the visitor really does arrive about an hour sooner,
+        # and telling them 21:05 would send them to a place they reach at 20:05.
+        result = await self._drop(stages, monkeypatch, 1)
+        stop2 = result.itinerary.stops[1]
+        assert stop2.slot == 2
+        assert stop2.arrival_time is not None
+        gap_min = (stop2.arrival_time - NOW).total_seconds() / 60
+        assert 60 <= gap_min < 75, f"expected one dwell plus a short walk, got {gap_min:.0f} min"
+
+    async def test_dropping_the_last_stop_leaves_the_others_alone(self, stages, monkeypatch):
+        result = await self._drop(stages, monkeypatch, 2)
+        assert [s.slot for s in result.itinerary.stops] == [0, 1]
+        assert result.itinerary.stops[0].arrival_time == NOW
+
+    async def test_the_rewritten_narrative_quotes_the_corrected_times(
+        self, stages, monkeypatch
+    ):
+        # The deterministic narrative prints arrival times, so a stale chain
+        # would be visible to the user in prose as well as in the stop list.
+        result = await self._drop(stages, monkeypatch, 1)
+        assert f"{result.itinerary.stops[1].arrival_time:%H:%M}" in result.itinerary.narrative
