@@ -10,7 +10,7 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 | 02 Oracle box + DB + backups | ⏸ blocked: waiting on 00 (A1 capacity) | the *box* is blocked; **Postgres is not** — a local `pgvector:pg18` restore now exists (see "Local database" below) | 2026-08-05 |
 | 03 Repo scaffold | ✅ done (**PR #1**, `0ab32d5`) + 03b closed out | all 6 tasks verified. 03b ran the cleanup SQL, `stamp head`, the e2e pair and `/health` against a real restored DB, and proved the two schema paths converge | 2026-08-05 |
 | 04 Pipeline backend | ✅ done (**PR #2**, `6afa5d8`) — task 9 stays `[~]`: p50 is the one target not met | 570 tests green. Live smoke: **all 4 checks pass on every run; 2 of 3 targets met** (ttfb 0.24-0.31s ✅, max 3 LLM calls ✅, **p50 6.10-6.45s ❌ vs the 6s target**). The miss is provider drift, proved by re-running the pre-fix commit today: same code, 4.05-4.99s yesterday, 5.60-8.45s today. Three cross-AI review passes, 17 findings, 15 fixed + 2 rejected on evidence | 2026-08-06 |
-| 05 Evals | ▶ in progress (PR open) — task 2 stays `[~]` | 3 layers, 607 tests green. **Every gate passes except the two walking-budget checks in layer 2** (0.769 vs 0.900), which is the direct consequence of a product call to report rather than enforce the budget. The evals found **six** phase-04 defects, all confirmed live | 2026-08-06 |
+| 05 Evals | ▶ in progress (PR open) — task 2 stays `[~]` | 3 layers, **622 tests green**. Every gate passes except the two walking-budget checks in layer 2 (**0.769 vs 0.900**), the direct consequence of a product call to report rather than enforce the budget. The evals found **six** phase-04 defects, all confirmed live; the cross-AI review then found **seven** more, four of them in the eval harness itself | 2026-08-06 |
 | 06 Frontend | ☐ not started | | |
 | 07 Deploy + CI + Terraform | ☐ not started | | |
 
@@ -106,6 +106,43 @@ uvicorn + curl /health     {"status":"ok","db":"ok"}   HTTP 200
 
 Record any deviation from the plan files here (what changed, why), so later sessions
 don't re-litigate. Keep it to one line per decision.
+
+- 2026-08-06 (phase 05): **Cross-AI review (codex, bugs-only, against the phase-05 diff):
+  seven findings, ALL SEVEN real, all fixed.** The striking part is where they were: **four of
+  the seven were in the eval harness itself**, i.e. in the newly written code whose whole job
+  is to catch problems. The "review fixes are the highest-risk code" rule generalises to "code
+  written with high confidence is", and nothing is written with more confidence than a scorer.
+  (a) `resolve_start_time` compared a client-supplied naive `prior_start` with an aware `now`
+  and raised `TypeError` — a **500 on a refinement turn**. `conversation_state` is
+  round-tripped verbatim and `Stop.arrival_time` has no tz validator, so a client serialising
+  "2026-08-12T19:00:00" with no offset triggers it. Reproduced before fixing; a naive time is
+  now attached to SF, the same call `SearchFilters._ensure_tz_aware` makes.
+  (b) The offline category scorers read positions rather than `stop.slot` — found
+  independently by my own diff read an hour earlier and fixed in `3148026`; codex confirmed it
+  with the same failure scenario. The one case where the two passes agreed.
+  (c) `run_compose` scored `chose_from_own_slot` with `if s.place_id in offered_anywhere`, so
+  a wholly invented id was excluded from it. The two metrics are meant to nest, and the
+  STRICTER one could therefore score higher than the looser one for the same proposal.
+  (d) `run_compose` did not pass `relaxations` to `validate`, unlike the request path — so the
+  runner counted a compromise the ladder had already reported. This was the entire cause of
+  `check.constraints_satisfied` sitting at 0.929; with the runner corrected it is **1.000**,
+  and the number I had been about to write up as an honest miss was an artefact of my own
+  harness.
+  (e) **`run_compose` validated before seeding arrival times, so `check.temporal_coherence`
+  was measuring nothing at all** and reporting a flawless 1.000 for it —
+  `temporal_coherence` short-circuits when no stop has an `arrival_time`. This is the exact
+  failure the harness's own README warns about, in the harness. Now seeds the chain first,
+  exactly as `run_pipeline` does; still 1.000, but now for a reason.
+  (f) `honesty.assess` let ONE caveat vouch for TWO relaxations, because `_caveat_for` renders
+  the same `detail` for every slot and the check was a plain substring `any(...)`. A dropped
+  caveat would have scored 1.0 — precisely the regression that half of `relaxation_reported`
+  exists to catch. Each relaxation now has to claim a distinct caveat.
+  (g) `check_gates` treated a missing NAMED metric as a breach but a whole missing PREFIX
+  family as nothing to do, printing "All gates pass" for a runner that had stopped emitting
+  its per-check scores.
+  **Nothing was rejected this round.** All seven are pinned by new tests, including
+  `tests/unit/test_evals_scoring.py`, which exists because the eval harness needs the same
+  scrutiny as the code it grades.
 
 - 2026-08-06 (phase 05): **The evals found SIX defects in phase-04 code, every one confirmed
   against the live pipeline before it was touched, and none findable by the 591 tests that

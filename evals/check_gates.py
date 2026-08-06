@@ -87,9 +87,19 @@ def check_layer(layer: str, config: dict) -> tuple[int, int]:
     for name, rule in (config.get("metrics") or {}).items():
         evaluate(name, rule)
     for prefix, rule in (config.get("prefixes") or {}).items():
-        for name in sorted(scores):
-            if name.startswith(prefix):
-                evaluate(name, rule)
+        matched = [name for name in sorted(scores) if name.startswith(prefix)]
+        if not matched:
+            # A named metric that vanishes from a results file is already a
+            # breach. A whole PREFIX that vanishes was not: the loop simply had
+            # nothing to iterate and the layer printed "All gates pass". A
+            # runner that stopped emitting its per-check scores would have gone
+            # green. Found by a cross-AI review; it is the same
+            # absence-of-evidence rule this file's own header states.
+            print(f"  BREACH {prefix + '*':<34} no metric with this prefix was reported")
+            breaches += 1
+            continue
+        for name in matched:
+            evaluate(name, rule)
     return breaches, misses
 
 

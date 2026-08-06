@@ -127,8 +127,20 @@ def resolve_start_time(
     """
     local_now = now.astimezone(CITY_TZ)
     if hint is None:
-        if prior_start is not None and prior_start > now:
-            return prior_start.astimezone(CITY_TZ)
+        if prior_start is not None:
+            # `prior_start` comes out of the client's `conversation_state`,
+            # which is round-tripped verbatim and therefore NOT trusted to be
+            # timezone-aware. `Stop.arrival_time` has no tz validator, so a
+            # client that serialises "2026-08-12T19:00:00" without an offset
+            # gets it back as a naive datetime, and comparing that with an
+            # aware `now` raises TypeError -- a 500 on a refinement turn.
+            # Found by a cross-AI review and reproduced. Attached to SF rather
+            # than rejected, the same call `SearchFilters._ensure_tz_aware`
+            # makes: the app is one city, so a naive local time is unambiguous.
+            if prior_start.tzinfo is None:
+                prior_start = prior_start.replace(tzinfo=CITY_TZ)
+            if prior_start > now:
+                return prior_start.astimezone(CITY_TZ)
         return local_now + timedelta(minutes=DEFAULT_START_DELAY_MIN)
 
     start = local_now.replace(

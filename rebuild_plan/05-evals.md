@@ -132,6 +132,14 @@ touched, and none of them findable by the 591 tests that were already green.
 The headline: a request naming no neighborhood was answered from a 1 km ring
 around the corpus centroid — 82 of 5,855 places — silently.
 
+**And the harness needed the same scrutiny as the code it grades.** The
+cross-AI review returned seven findings, all real; FOUR were in `evals/`
+itself, including a `check.temporal_coherence` of 1.000 that was measuring
+nothing (the runner validated before seeding arrival times) and a
+`constraints_satisfied` of 0.929 that was an artefact of the runner not passing
+`relaxations` to `validate`. `tests/unit/test_evals_scoring.py` exists because
+of that round.
+
 ## Starter prompt
 
 > Read `rebuild_plan/README.md`, `PROGRESS.md`, and `rebuild_plan/05-evals.md`. Execute

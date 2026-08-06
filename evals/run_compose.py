@@ -34,6 +34,7 @@ import argparse
 import asyncio
 
 from app.config import get_model_config
+from app.geo import seed_arrival_times
 from app.pipeline.compose import hydrate, offered_candidate, propose_itinerary
 from app.pipeline.validate import candidate_place_ids, validate
 from evals.common import RunWriter, mean, print_scores
@@ -85,15 +86,36 @@ async def run_once(scenario: FrozenScenario, run: int) -> dict:
 
     offered_anywhere = candidate_place_ids(scenario.candidates)
     unoffered = [s.place_id for s in proposal.stops if s.place_id not in offered_anywhere]
+    # An invented id counts here too. The two metrics are meant to nest --
+    # "offered for its own slot" is strictly stronger than "offered at all" --
+    # and excluding inventions broke that, so the STRICTER score could come
+    # back higher than the looser one for the same proposal. Found by a
+    # cross-AI review.
     wrong_slot = [
         s.place_id
         for s in proposal.stops
-        if s.place_id in offered_anywhere and offered_candidate(s, scenario.candidates) is None
+        if offered_candidate(s, scenario.candidates) is None
     ]
 
     itinerary = hydrate(proposal, scenario.spec, scenario.candidates)
+    # Seed the arrival chain before validating, exactly as `run_pipeline` does.
+    # Without it every stop reaches `validate` with `arrival_time=None`,
+    # `temporal_coherence` short-circuits to 1.0 because it cannot check what
+    # it does not know, and `check.temporal_coherence` reported a flawless
+    # 1.000 while measuring nothing at all. Found by a cross-AI review; it is
+    # the exact failure mode this harness's own README warns about.
+    itinerary = itinerary.model_copy(
+        update={"stops": seed_arrival_times(itinerary.stops, scenario.spec.start_time)}
+    )
     result = validate(
-        itinerary, scenario.spec, scenario.candidates, scenario.unfilled_slots
+        itinerary,
+        scenario.spec,
+        scenario.candidates,
+        scenario.unfilled_slots,
+        # The request path passes these; omitting them made the runner score a
+        # compromise the ladder had already reported as a `constraints_satisfied`
+        # violation, which production does not.
+        scenario.relaxations,
     )
     return {
         "id": scenario.id,

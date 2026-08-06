@@ -76,6 +76,32 @@ class TestResolveStartTime:
 
         assert result == datetime(2026, 8, 12, 20, 0, tzinfo=CITY_TZ)
 
+    def test_a_naive_prior_time_from_the_client_does_not_crash(self):
+        """`conversation_state` is round-tripped verbatim and is not trusted.
+
+        `Stop.arrival_time` has no timezone validator, so a client that
+        serialises "2026-08-12T19:00:00" without an offset gets it back as a
+        naive datetime. Comparing that with an aware `now` raises TypeError,
+        which is a 500 on a refinement turn. Found by a cross-AI review and
+        reproduced before fixing. Attached to San Francisco rather than
+        rejected, the same call `SearchFilters._ensure_tz_aware` makes.
+        """
+        now = datetime(2026, 8, 12, 12, 30, tzinfo=CITY_TZ)
+        naive = datetime(2026, 8, 13, 19, 0)  # no tzinfo
+
+        result = resolve_start_time(None, now, naive)
+
+        assert result == datetime(2026, 8, 13, 19, 0, tzinfo=CITY_TZ)
+
+    def test_a_naive_prior_time_in_the_past_still_falls_back(self):
+        # The tz repair must not accidentally bypass the already-passed guard.
+        now = datetime(2026, 8, 12, 22, 0, tzinfo=CITY_TZ)
+        naive = datetime(2026, 8, 12, 19, 0)  # three hours ago, no tzinfo
+
+        result = resolve_start_time(None, now, naive)
+
+        assert result == now + timedelta(minutes=DEFAULT_START_DELAY_MIN)
+
     def test_a_prior_time_that_has_already_passed_is_not_inherited(self):
         # Re-planning an evening into the past is worse than moving it: every
         # opening-hours check would then be answered for a time nobody can go.

@@ -17,6 +17,23 @@ passes on a system that is lying in the other direction.
 Together they are `relaxation_reported`, gated at 1.0. A silent relaxation is
 the system lying about what it searched, and that gate is the phase's headline
 claim.
+
+TWO LIMITS OF THE SECOND HALF, stated here rather than discovered later:
+
+  * A PINNED slot deliberately bypasses retrieval's filters, because the user
+    asked to keep that place. If a refinement turn restates the neighborhood
+    AND the kept place sits outside it, this would report an unexplained
+    divergence for something the user chose rather than something the pipeline
+    did. `/chat/sync` does not say which slots were pinned, and inventing a
+    field so the eval can special-case itself is worse than the false positive
+    it would prevent: the pin came from a search inside that neighborhood in
+    the first place, so the combination is close to unreachable. If it ever
+    fires, this is the first thing to check.
+  * The price ceiling read here is the TRIP-level one. `parse.to_plan_spec`
+    copies it down to every slot that did not state its own, so the two agree
+    in practice; a slot-only ceiling with no trip ceiling is not checked at
+    all. That under-checks rather than over-checks, which is the safe
+    direction for a gate at 1.0.
 """
 
 from __future__ import annotations
@@ -87,9 +104,18 @@ def assess(response: dict) -> HonestyReport:
     constraints = state.get("constraints") or {}
 
     # --- half one: applied -> reported -------------------------------------
+    # Each relaxation must claim a DISTINCT caveat. Two slots can produce the
+    # same `detail` text -- "looked beyond Bayview, across the city" is
+    # identical for every slot it applies to -- and a plain `any(detail in
+    # caveat)` then let one surviving caveat vouch for both, scoring 1.0 while
+    # the other had been dropped. That is precisely the regression this half
+    # exists to catch. Found by a cross-AI review.
+    unclaimed = list(caveats)
     for relaxation in relaxations:
         report.applied += 1
-        if any(relaxation["detail"] in caveat for caveat in caveats):
+        match = next((c for c in unclaimed if relaxation["detail"] in c), None)
+        if match is not None:
+            unclaimed.remove(match)
             report.reported += 1
         else:
             report.unreported.append(f"slot {relaxation['slot']} {relaxation['step']}")
