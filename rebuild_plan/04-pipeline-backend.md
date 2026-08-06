@@ -215,7 +215,7 @@ in-process ASGI transport, which buffers and cannot measure TTFB).
 
 | query | llm_calls | ttfb | total | outcome |
 |---|---|---|---|---|
-| ordinary | 2 | 0.25s | 4.67s | 2 stops, no violations |
+| ordinary | 2 | 0.24s | ~4.4s | 2 stops, no violations |
 | refinement | 2 | 0.01s | 4.52s | kept the pinned stop, changed the other |
 | over-constrained | 2 | 0.01s | 4.05s | 1 stop **with** caveats naming the relaxation |
 | impossible | 3 | 0.01s | 6.01s | **no itinerary**, explains why |
@@ -224,7 +224,7 @@ in-process ASGI transport, which buffers and cannot measure TTFB).
 |---|---|
 | <= 3 LLM calls | **3** max, 2 typical ✅ |
 | first SSE event < 1s | **0.25s** worst ✅ |
-| p50 < 6s end-to-end | **4.59s** ✅ |
+| p50 < 6s end-to-end | **4.05-4.64s** over five runs ✅ |
 
 **All four checks passed and every target was met.**
 

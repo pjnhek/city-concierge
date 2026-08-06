@@ -9,7 +9,7 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 | 01 Data rescue | ✅ done | dump verified, 2 locations. Source DB **1163 MB** (size the Oracle volume from this) | 2026-08-05 |
 | 02 Oracle box + DB + backups | ⏸ blocked: waiting on 00 (A1 capacity) | the *box* is blocked; **Postgres is not** — a local `pgvector:pg18` restore now exists (see "Local database" below) | 2026-08-05 |
 | 03 Repo scaffold | ✅ done (**PR #1**, `0ab32d5`) + 03b closed out | all 6 tasks verified. 03b ran the cleanup SQL, `stamp head`, the e2e pair and `/health` against a real restored DB, and proved the two schema paths converge | 2026-08-05 |
-| 04 Pipeline backend | ▶ all 10 tasks done, awaiting PR (`phase-04-pipeline`) | 543 tests green, live smoke run with real keys. 2 of 3 latency targets met; p50 6.44s vs 6s, 93% of it OpenAI API time | 2026-08-05 |
+| 04 Pipeline backend | ▶ all 10 tasks done, awaiting PR (`phase-04-pipeline`) | 556 tests green. Live smoke with real keys: **all 4 checks pass, all 3 targets met** (p50 4.05s, ttfb 0.24s, max 3 LLM calls) on `gpt-5.4-mini`. Two cross-AI review passes, 13 findings, 12 fixed + 1 rejected on evidence | 2026-08-05 |
 | 05 Evals | ☐ not started | | |
 | 06 Frontend | ☐ not started | | |
 | 07 Deploy + CI + Terraform | ☐ not started | | |
