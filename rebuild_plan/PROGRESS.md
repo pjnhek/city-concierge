@@ -10,7 +10,7 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 | 02 Oracle box + DB + backups | ⏸ blocked: waiting on 00 (A1 capacity) | the *box* is blocked; **Postgres is not** — a local `pgvector:pg18` restore now exists (see "Local database" below) | 2026-08-05 |
 | 03 Repo scaffold | ✅ done (**PR #1**, `0ab32d5`) + 03b closed out | all 6 tasks verified. 03b ran the cleanup SQL, `stamp head`, the e2e pair and `/health` against a real restored DB, and proved the two schema paths converge | 2026-08-05 |
 | 04 Pipeline backend | ✅ done (**PR #2**, `6afa5d8`) — task 9 stays `[~]`: p50 is the one target not met | 570 tests green. Live smoke: **all 4 checks pass on every run; 2 of 3 targets met** (ttfb 0.24-0.31s ✅, max 3 LLM calls ✅, **p50 6.10-6.45s ❌ vs the 6s target**). The miss is provider drift, proved by re-running the pre-fix commit today: same code, 4.05-4.99s yesterday, 5.60-8.45s today. Three cross-AI review passes, 17 findings, 15 fixed + 2 rejected on evidence | 2026-08-06 |
-| 05 Evals | ▶ in progress (PR open) — task 2 stays `[~]` | 3 layers, **622 tests green**. Every gate passes except the two walking-budget checks in layer 2 (**0.769 vs 0.900**), the direct consequence of a product call to report rather than enforce the budget. The evals found **six** phase-04 defects, all confirmed live; the cross-AI review then found **seven** more, four of them in the eval harness itself | 2026-08-06 |
+| 05 Evals | ✅ done (**PR #3**, `6e609f8`) — task 2 stays `[~]`: the walking-budget gates are the one target not met | 3 layers, **622 tests green** on `main` after the merge. Every gate passes except the two walking-budget checks in layer 2 (**0.769 vs 0.900**), the direct consequence of a product call to report rather than enforce the budget. The evals found **six** phase-04 defects, all confirmed live; the cross-AI review then found **seven** more, four of them in the eval harness itself | 2026-08-06 |
 | 06 Frontend | ☐ not started | | |
 | 07 Deploy + CI + Terraform | ☐ not started | | |
 
@@ -106,6 +106,14 @@ uvicorn + curl /health     {"status":"ok","db":"ok"}   HTTP 200
 
 Record any deviation from the plan files here (what changed, why), so later sessions
 don't re-litigate. Keep it to one line per decision.
+
+- 2026-08-06 (phase 05): **Merged as PR #3 (`6e609f8`) by the agent at the user's explicit
+  instruction**, which is a deliberate one-off deviation from this repo's "never auto-merge;
+  the user merges" rule in CLAUDE.md. Recorded because the rule exists so that a human reviews
+  before the merge, and a future session reading the history should not take this as licence
+  to merge on its own. Verified on `main` after the merge, not before: ruff, mypy (23 files),
+  622 tests, no-legacy-deps — all green. The merge was a clean merge commit; `main` had not
+  moved since the branch was cut.
 
 - 2026-08-06 (phase 05): **Cross-AI review (codex, bugs-only, against the phase-05 diff):
   seven findings, ALL SEVEN real, all fixed.** The striking part is where they were: **four of
