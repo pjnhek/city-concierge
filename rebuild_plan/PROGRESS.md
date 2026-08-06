@@ -9,7 +9,7 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 | 01 Data rescue | ✅ done | dump verified, 2 locations. Source DB **1163 MB** (size the Oracle volume from this) | 2026-08-05 |
 | 02 Oracle box + DB + backups | ⏸ blocked: waiting on 00 (A1 capacity) | the *box* is blocked; **Postgres is not** — a local `pgvector:pg18` restore now exists (see "Local database" below) | 2026-08-05 |
 | 03 Repo scaffold | ✅ done (**PR #1**, `0ab32d5`) + 03b closed out | all 6 tasks verified. 03b ran the cleanup SQL, `stamp head`, the e2e pair and `/health` against a real restored DB, and proved the two schema paths converge | 2026-08-05 |
-| 04 Pipeline backend | ▶ all 10 tasks done, awaiting PR (`phase-04-pipeline`) | 556 tests green. Live smoke with real keys: **all 4 checks pass, all 3 targets met** (p50 4.05s, ttfb 0.24s, max 3 LLM calls) on `gpt-5.4-mini`. Two cross-AI review passes, 13 findings, 12 fixed + 1 rejected on evidence | 2026-08-05 |
+| 04 Pipeline backend | ▶ 9 of 10 tasks done + task 9 `[~]`, awaiting PR (`phase-04-pipeline`) | 570 tests green. Live smoke: **all 4 checks pass on every run; 2 of 3 targets met** (ttfb 0.24-0.31s ✅, max 3 LLM calls ✅, **p50 6.10-6.45s ❌ vs the 6s target**). The miss is provider drift, proved by re-running the pre-fix commit today: same code, 4.05-4.99s yesterday, 5.60-8.45s today. Three cross-AI review passes, 17 findings, 15 fixed + 2 rejected on evidence | 2026-08-06 |
 | 05 Evals | ☐ not started | | |
 | 06 Frontend | ☐ not started | | |
 | 07 Deploy + CI + Terraform | ☐ not started | | |
@@ -106,6 +106,57 @@ uvicorn + curl /health     {"status":"ok","db":"ok"}   HTTP 200
 
 Record any deviation from the plan files here (what changed, why), so later sessions
 don't re-litigate. Keep it to one line per decision.
+
+- 2026-08-06 (phase 04): **THIRD cross-AI review**, scoped to the 3-commit delta the first two
+  rounds never saw — which was entirely code written to *fix* those rounds, where both previous
+  passes found every one of their bugs. Four findings: **three fixed, one rejected.**
+  (a) `closed_at_arrival` and `temporal_coherence` keyed their SQL results by `place_id`, so a
+  venue picked for two slots collapsed to one verdict — an open 19:00 stop inheriting the 22:00
+  "closed" and being DROPPED, or a shut one inheriting "open" and shipping. Reproduced against
+  the corpus (two rows in, one key out), fixed with `WITH ORDINALITY`, and the two functions are
+  now one `_openness_at_arrival` so they cannot drift. (b) A confirmed closure that could not be
+  attributed to a stop fell back to a `slot=None` violation, which neither `repair` nor the drop
+  rule can act on — a known-closed venue shipped in silence. It still ships (there is nothing to
+  repair), but now carries a caveat, which is the fail-open-but-loudly rule the DB-backed pair
+  follows everywhere else. (c) Ranking retry attempts by violation COUNT made "you gave me one of
+  the two stops" equal to "$5 over budget", so a retry that fixed the missing stop tied and lost
+  the tie-break — throwing away the model call `RETRY_WORTH_IT` had just been widened to spend.
+  Costly violations rank first now.
+  **Rejected:** finding (d), that `detect_dietary`'s negation guard mis-handles "I do not want
+  vegan or vegetarian restaurants". Traced against the code: the word before `vegan` is "want",
+  not a negation, so BOTH terms are returned — the reported behaviour ("ignores vegan, records
+  vegetarian") does not occur. The general point, that only the immediately preceding word is
+  examined, is true and DELIBERATE: widening the window trades a false positive (an over-narrow
+  search, which the caveats surface) for a false negative (a dietary filter that silently never
+  binds), and that is the wrong trade for the one constraint the ladder may never relax.
+  **Worth keeping: nothing had ever exercised the per-slot attribution.** Review 2's headline fix
+  was verified by hand against the corpus and never pinned by a test; the test that looked like it
+  covered it asserted only that the check *name* appeared, which the unattributable fallback
+  satisfies too. Both defects above lived in that blind spot.
+
+- 2026-08-06 (phase 04): **Two more defects found by triaging the review rather than by the
+  review.** (a) The round-2 fix for "non-vegetarian" scanned only the FIRST occurrence of a term,
+  so "not vegan but my partner is vegan" dropped the constraint entirely — a false negative
+  introduced by the fix for the opposite false positive, and the third round running of a fix
+  breaking something. A term now counts if it appears un-negated anywhere. (b) A slot with no stop
+  was explained by the ladder and by the drop rule, but not by the composer: it can omit a slot,
+  or name a `place_id` it was never offered, which `hydrate` drops *before validation sees it*.
+  Either way the itinerary shipped short with no caveat while the narrative went on describing a
+  venue that is not there — the same "worse lie" the drop rule exists to prevent, through a
+  different door. Both doors now get the drop rule's answer: name what is missing, rewrite the
+  prose, flag `narrative_superseded` so the client replaces what it rendered. (Product call, put
+  to the user before implementing; the user chose fix-now over defer-to-phase-05.)
+
+- 2026-08-06 (phase 04): **The p50 < 6s target is currently MISSED and is being shipped that
+  way, honestly labelled, rather than relaxed** (user's call). Shipping commit measures p50
+  6.10-6.45s over three runs; all four behavioural checks pass on every run and the other two
+  targets are met. It is not the phase-04 code: re-running the **pre-fix** commit today gave
+  5.60-8.45s against the 4.05-4.99s the identical code recorded yesterday, interleaved A/B pairs
+  put the post-fix code ahead of the pre-fix code twice, and the per-query LLM call count is
+  identical (2, 3, 2, 3) across every run. ~93% of a request is provider latency on two calls
+  that cannot be parallelised, so there is no lever here worth pulling. Accepted because the
+  first SSE frame still lands in ~0.25s: the frontend can stream, and caching is available
+  later. Both are phase 06/07 work. `scripts/smoke_chat.py` still exits 1 on this and should.
 
 - 2026-08-05 (phase 04/05 spec): Added a **constraint relaxation ladder** to `retrieve.py`
   (`04-pipeline-backend.md`, new section + task 2b) and matching evals (`05-evals.md` 3b).

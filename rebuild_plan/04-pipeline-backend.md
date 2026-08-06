@@ -173,6 +173,9 @@ Also keep a non-streaming `POST /chat/sync` returning the final JSON (for tests/
 parse:   {provider: openai, model: gpt-4o-mini, temperature: 1.0}
 compose: {provider: openai, model: gpt-4o-mini, temperature: 1.0}
 ```
+**Superseded — the checked-in default is `gpt-5.4-mini`**, chosen by benchmark (see "The
+model was chosen by measurement" below). `gpt-4o-mini` misses p50 and `gpt-4.1-nano` fails
+the refinement turn. Do not "correct" `configs/model.yaml` back to match this snippet.
 Env overrides: `LLM_PROVIDER`, `LLM_MODEL` apply to both stages. One tiny factory
 (`app/llm.py`, <60 loc): returns an `AsyncOpenAI` client + model name; provider `openai`
 only in this phase — the interface (messages in, parsed pydantic out) is what keeps other
@@ -202,11 +205,13 @@ providers pluggable later. **No per-provider adapter framework. YAGNI.**
 - [x] **7.** `retime.py` port + recorded-response test.
 - [x] **8.** `main.py` SSE orchestration + `/chat/sync`; e2e test with all LLM calls faked
   asserting the full event sequence.
-- [x] **9.** Live smoke (real keys, **4** queries: one ordinary, one refinement turn, one
+- [~] **9.** Live smoke (real keys, **4** queries: one ordinary, one refinement turn, one
   deliberately over-constrained that must trigger the ladder, one impossible that must fail
   honestly): record latency + LLM-call count. Target: **≤3 LLM calls, p50 < 6s end-to-end,
   first SSE event < 1s.** The over-constrained query must return a usable itinerary *with*
   caveats naming what was relaxed; the impossible one must return no itinerary and say why.
+  **`[~]` because the p50 target is currently missed** — all four behavioural checks pass on
+  every run, but p50 sits at 6.10-6.45s. Measured, not waived; see below.
 - [x] **10.** `user_query_log` insert as a background task (port v1 behavior). PR.
 
 ## Live smoke results (2026-08-05, real keys, real corpus, real model)
@@ -228,6 +233,32 @@ in-process ASGI transport, which buffers and cannot measure TTFB).
 | p50 < 6s end-to-end | **4.05-4.64s** over five runs ✅ |
 
 **All four checks passed and every target was met.**
+
+### Re-measured 2026-08-06 after the third review: p50 now MISSED ❌
+
+The same harness on the shipping commit reports **p50 6.10 / 6.29 / 6.45s over three runs**.
+All four behavioural checks still pass on every run; ttfb 0.24-0.31s and the call budget are
+unchanged. The target itself is **not** being relaxed, and the number is not being reported as
+green.
+
+It is provider drift, not the phase-04 code, and that was established by measurement rather
+than by argument:
+
+| what was measured | p50 |
+|---|---|
+| `554ae09` (pre-review-3), recorded 2026-08-05 | 4.05-4.99s |
+| `554ae09`, **re-run 2026-08-06**, identical code | 5.60 / 5.87 / 6.21 / 8.45s |
+| `5991653` (shipping), 2026-08-06 | 6.10 / 6.29 / 6.45s |
+
+Interleaved A/B pairs run back to back on the same afternoon put the post-fix code **ahead**
+of the pre-fix code twice (base 6.21 vs head 5.52; base 8.45 vs head 5.24), and the LLM call
+count per query is byte-identical across every run (2, 3, 2, 3). A ~1.5s upward shift on
+unchanged code is the whole story; the review-3 fixes add no model calls and no network work.
+
+Accepted for now (user's call, 2026-08-06): ship it and record the number. The levers when it
+matters are the frontend's own streaming — the first SSE frame still lands in ~0.25s, so the
+user sees progress long before the total — and caching. Both belong to phases 06/07, not here.
+`scripts/smoke_chat.py` correctly still **exits 1** on this; that is the harness working.
 
 ### The model was chosen by measurement, not by default
 
