@@ -10,7 +10,7 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 | 02 Oracle box + DB + backups | ⏸ blocked: waiting on 00 (A1 capacity) | the *box* is blocked; **Postgres is not** — a local `pgvector:pg18` restore now exists (see "Local database" below) | 2026-08-05 |
 | 03 Repo scaffold | ✅ done (**PR #1**, `0ab32d5`) + 03b closed out | all 6 tasks verified. 03b ran the cleanup SQL, `stamp head`, the e2e pair and `/health` against a real restored DB, and proved the two schema paths converge | 2026-08-05 |
 | 04 Pipeline backend | ✅ done (**PR #2**, `6afa5d8`) — task 9 stays `[~]`: p50 is the one target not met | 570 tests green. Live smoke: **all 4 checks pass on every run; 2 of 3 targets met** (ttfb 0.24-0.31s ✅, max 3 LLM calls ✅, **p50 6.10-6.45s ❌ vs the 6s target**). The miss is provider drift, proved by re-running the pre-fix commit today: same code, 4.05-4.99s yesterday, 5.60-8.45s today. Three cross-AI review passes, 17 findings, 15 fixed + 2 rejected on evidence | 2026-08-06 |
-| 05 Evals | ☐ not started | | |
+| 05 Evals | ▶ in progress (PR open) — task 2 stays `[~]` | 3 layers, 607 tests green. **Every gate passes except the two walking-budget checks in layer 2** (0.769 vs 0.900), which is the direct consequence of a product call to report rather than enforce the budget. The evals found **six** phase-04 defects, all confirmed live | 2026-08-06 |
 | 06 Frontend | ☐ not started | | |
 | 07 Deploy + CI + Terraform | ☐ not started | | |
 
@@ -106,6 +106,115 @@ uvicorn + curl /health     {"status":"ok","db":"ok"}   HTTP 200
 
 Record any deviation from the plan files here (what changed, why), so later sessions
 don't re-litigate. Keep it to one line per decision.
+
+- 2026-08-06 (phase 05): **The evals found SIX defects in phase-04 code, every one confirmed
+  against the live pipeline before it was touched, and none findable by the 591 tests that
+  were already green.** Listed worst first.
+  **(a) A request that named no neighborhood was answered from a 1 km ring around the corpus
+  centroid.** `retrieve_candidates` fell back to the mean of every place's coordinates when no
+  neighborhood was given, and `geo_scopes` starts at the TIGHTEST scope — so that centroid
+  became the FIRST rung rather than a widening step: 82 of 5,855 places, in Mission Bay. It
+  returned eight, cleared `min_candidates`, and the ladder never advanced, so the narrowing was
+  not a relaxation and earned no caveat. Live, "I want to see an art museum this afternoon,
+  then get coffee" returned an American restaurant on Illinois Street with the narrative
+  explaining it "gives the outing a nice cultural feel"; the corpus holds 197 museums and
+  galleries, none inside the ring. Found because six unrelated city-wide golden queries all
+  came back with the same Mission Bay cluster. An anchor is now only ever somewhere the user
+  put on the map. hit@5 0.844 → 0.969 on this change alone.
+  **(b) Validation was deleting stops retrieval was right to offer.** `category_matches` read
+  `primary_type` alone against a hand-written 18-entry list while the retrieval filter matched
+  `types[] && ... OR primary_type = ANY(...)`. 801 rows across 121 primary types — 13.7% of the
+  corpus — were offered and guaranteed to fail, and `category_compliance` is in
+  `DROP_ON_VIOLATION`, so they were deleted rather than flagged: "vegan dinner then a drink"
+  spent the bounded retry and then dropped the dinner, with a Vegan Restaurant in the candidate
+  list. The check now evaluates the same predicate `compile_filters` compiles to SQL, over the
+  same two columns; `types[]` is carried through Candidate to Stop. A corpus test asserts the
+  equivalence per family so they cannot drift again.
+  **(c) The same defect through the strict door.** `_STRICT_TYPE_KEYWORDS` is for cuisine words
+  the family table cannot express, but it also carried "dessert", which IS a family name — ten
+  primary_types to retrieval, three here. And it was the only key `parse` can produce, since
+  `SlotCategory` contains none of the cuisine words, so the table's entire production effect
+  was this defect. Removed; a test now asserts no strict keyword may also be a family name.
+  **(d) A refinement turn silently moved the whole evening.** "keep the dinner spot but find
+  somewhere quieter for drinks" states no time, so `resolve_start_time` fell through to
+  now + 30 min: a Thursday 19:00 dinner became a Wednesday 13:00 one, the bar slot then
+  returned a CAFE because bars are shut at 14:30, and the only trace was a caveat saying the
+  kept restaurant "may not be open at the time this itinerary now starts". Both refinement
+  turns failed `temporal_coherence` on every eval run. The prior start is now inherited when
+  the turn names no time; a stated time still wins; a past start is not inherited.
+  **(e) An over-budget walk was flagged and never said out loud.** Both scorers carry
+  `slot=None`, so `repair` and the drop rule skip them, and neither is in `RETRY_WORTH_IT` —
+  so "dinner then dessert, no more than ten minutes walking" shipped a 1.2 km route against an
+  800 m budget with zero caveats and a narrative claiming it was "within your walking limit".
+  It now earns a caveat naming the real distance, computed on the FINAL itinerary because
+  dropping a stop changes the walk. (Product call, user chose report-not-enforce.)
+  **(f) "Tomorrow morning" was planned for midnight.** No part-of-day guidance in the parse
+  prompt, so the model emitted hour 0 and the opening-hours filter was answered for 00:00.
+  Also fixed, in passing: the offline `category_compliance`/`_strict` scorers did not abstain
+  on an uninterpretable category the way the runtime guard does, so every `attraction` or
+  `other` slot was marked down — "an art museum then coffee" returned the Asian Art Museum and
+  a coffee shop and scored 0.5. Both now share one implementation with the guard's rule.
+
+- 2026-08-06 (phase 05): **Two gates are missed and are being shipped that way**, in layer 2:
+  `check.geographic_coherence` and `check.walking_budget_respected`, both **0.769 against
+  0.900**. This is (e)'s product call showing up as a number, not a surprise: the composer is
+  told each candidate's walking minutes and asked to respect the budget, and on city-wide
+  requests it does so about 80% of the time. The pipeline now tells the user when it did not.
+  ENFORCING the budget means deriving slots 1..n's radius from the remaining allowance instead
+  of the fixed 1000/2500 m ladder, which would empty tightly-budgeted slots onto the relaxation
+  ladder and change ladder behaviour across the board — a retrieval redesign, not an eval.
+  Deferred deliberately; task 2 in `05-evals.md` stays `[~]`. Layer 3 scores the same two
+  checks at 0.929, because e2e requests name neighborhoods and layer 2's set deliberately
+  includes city-wide ones. **The threshold was not lowered and must not be.**
+
+- 2026-08-06 (phase 05): **The smoke test's "impossible" case no longer demands zero stops**
+  (product call, user's decision, put to them with the corpus evidence). "A vegan dessert place
+  in Bayview open at 3am" now returns Nobhill Pizza & Shawarma instead of nothing. That is not
+  a regression in the ladder: Google's own `types[]` for that row are {pizza_restaurant,
+  ice_cream_shop, dessert_shop, confectionery, vegetarian_restaurant, ...}, so the corpus
+  really does say it is a dessert shop serving vegetarian food, and retrieval offered it for
+  exactly that reason. The old refusal came from (b) — reading `primary_type` alone — which is
+  the same misreading that was deleting 801 good rows. Exactly two places city-wide match
+  vegetarian + dessert-family + open at 03:00, and both qualify only through `types[]`, so the
+  request is near-impossible rather than impossible. The bar is now what it should always have
+  been: answer with nothing and say why, OR answer with a fallback and label it as one; never
+  answer silently. The eval's split is renamed `near_impossible` for the same reason, and the
+  genuinely-empty path stays gated deterministically in `tests/e2e/test_retrieval_corpus.py`.
+  **Rejected the alternative** (require `primary_type` to carry the family) on cost: it needs
+  the family `primary_types` lists completed against 121 unlisted corpus types first, or (b)
+  simply returns through that door.
+
+- 2026-08-06 (phase 05): **Three seams were added to phase-04 code so the evals could measure
+  the thing rather than a proxy**, which is what `05-evals.md` means by "if an eval needs a
+  private hook, fix the pipeline". (a) `compose.propose_itinerary` splits the model call out of
+  `compose_itinerary`, because `hydrate` deletes an unoffered `place_id` before validation sees
+  it — so `chose_only_provided_ids` read on the hydrated result is 1.0 by construction and says
+  nothing about the prompt. The alternative was a second copy of the compose call inside the
+  harness, which is how v1's eval harness drifted from production twice. (b)
+  `PipelineResult.relaxations` and a `relaxations` key on `/chat/sync` and the SSE `done`
+  event: the same information as the relaxation caveats, in a shape a client can branch on and
+  an eval can check without string-matching English. (c) `validate()` and
+  `itinerary_violations()` take `relaxations` alongside `unfilled_slots`, applying the existing
+  rule to the ladder's other output — a neighborhood or price ceiling the ladder openly
+  loosened is out of scope for `constraints_satisfied` rather than a failure of it.
+
+- 2026-08-06 (phase 05): **The golden set is authored, not observed, and says so in the file.**
+  The plan called for mining the ~30 commonest real query patterns from `user_query_log`; that
+  table is empty (verified phase 01), so there is no demand distribution to inherit. 32 cases
+  seeded from v1's `configs/eval_queries.yaml` and spread across the corpus: 15 neighborhoods
+  plus a city-wide split, four category families plus the no-family path, three price bands, a
+  rating floor, a dietary case, morning through late night. Expected ids are derived by
+  structured SQL from a hand-written `reference` predicate, never by running the retriever —
+  the structural gate (quality floors, hours, price, neighborhood, family) is deliberately
+  SHARED with production, since scoring retrieval against rows it could never return measures
+  nothing, while the semantics are deliberately NOT shared, since routing them through
+  `family_for_request` would let a mis-mapped family move both sides together and cancel out.
+  One case was rewritten mid-phase and it is worth recording why: `quick cheap lunch` in the
+  Financial District had a four-type reference against ~60 places across 24 types, and
+  retrieval's answer (MIXT Salads, sweetgreen) was correct. A broad query with a narrow
+  reference is a permanent MISS for a non-bug, and a suite with a permanent MISS in it teaches
+  you to skim past misses — so the QUERY was sharpened rather than the reference widened until
+  anything counted.
 
 - 2026-08-06 (phase 04): **THIRD cross-AI review**, scoped to the 3-commit delta the first two
   rounds never saw — which was entirely code written to *fix* those rounds, where both previous

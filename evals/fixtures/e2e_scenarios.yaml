@@ -1,0 +1,86 @@
+# End-to-end scenarios: raw user messages over HTTP, real model, real corpus.
+#
+# Three splits, because one number over all of them would be dishonest. A
+# pipeline that returns nothing for an impossible request is behaving
+# correctly, and averaging that into `committed_rate` would penalise the one
+# case where saying no is the right answer.
+#
+#   satisfiable      an itinerary is expected. Gated on committed_rate = 1.0.
+#   near_impossible  either answer is acceptable; SILENCE is not. Gated on
+#                    "returned nothing and said why, OR returned a fallback and
+#                    labelled it as one".
+#   overconstrained  an itinerary IS expected, and every compromise made to
+#                    produce it must be reported. Gated on
+#                    relaxation_reported = 1.0.
+#
+# The middle split was first written as `unsatisfiable` and gated on "returns
+# no itinerary". That is not a property natural language can reach reliably
+# here: the ladder is allowed to widen the neighborhood and soften the query,
+# so a request is only truly unanswerable when the never-relaxed axes -- hours,
+# business status, dietary -- are empty CITY-WIDE, and the parse step decides
+# which of those a sentence even binds. "A vegan dessert place in Bayview open
+# at 3am" has exactly two city-wide matches, both qualifying through Google's
+# types[] array rather than their primary_type, so it is near-impossible rather
+# than impossible. The genuinely-empty path is gated deterministically instead,
+# at the retrieval layer, in tests/e2e/test_retrieval_corpus.py.
+#
+# What is gated here is the property that survives either outcome: the answer
+# must never be silent about how hard it had to look.
+#
+# `follow_up` makes a case a refinement turn: turn 2 posts turn 1's
+# `conversation_state` back verbatim, which is the real multi-turn path.
+
+splits:
+  satisfiable:
+    - id: mission_dinner_drinks
+      message: dinner and cocktails in the Mission, around 7pm tomorrow
+
+    - id: north_beach_three_stops
+      message: dinner, then drinks, then dessert in North Beach tomorrow at 6pm
+
+    - id: outer_sunset_morning
+      message: coffee and then breakfast in the Outer Sunset tomorrow morning
+
+    - id: unlocated_museum_then_coffee
+      message: I want to see an art museum tomorrow afternoon, then get coffee
+      notes: >
+        The regression case. A request that names no neighborhood used to be
+        answered from a 1 km ring around the corpus centroid, so this returned
+        an American restaurant on Illinois Street described as having "a nice
+        cultural feel". Kept in the suite permanently.
+
+    - id: refinement_quieter_drinks
+      message: dinner and drinks in the Mission tomorrow at 7pm
+      follow_up: keep the dinner spot but find somewhere quieter for drinks
+      notes: The slot the user kept must not change; the other one must.
+
+    - id: refinement_cheaper_dessert
+      message: dinner then dessert in North Beach tomorrow at 7pm
+      follow_up: keep dinner where it is but find somewhere cheaper for dessert
+
+  near_impossible:
+    - id: vegan_dessert_at_3am
+      message: a vegan dessert place in Bayview open at 3am tonight
+      notes: >
+        Two city-wide matches, both qualifying only through their types[]
+        array. Whatever comes back must name the compromise.
+
+    - id: gluten_free_omakase_at_4am
+      message: gluten free omakase in the Presidio open at 4am tonight
+      notes: >
+        Gluten-free has no column in the schema at all, so it can only ride
+        the query text into the vector search -- which the response has to
+        admit rather than imply a guarantee the data cannot support.
+
+  overconstrained:
+    - id: vegan_omakase_bayview_cheap
+      message: vegan omakase in Bayview tomorrow night, under $15 a head
+
+    - id: bayview_late_dessert
+      message: dessert in Bayview late tomorrow night
+
+    - id: hayes_valley_late_sushi
+      message: cheap sushi in Hayes Valley tomorrow at 10pm
+
+    - id: presidio_heights_cheap_dinner
+      message: dinner in Presidio Heights tomorrow at 9pm, nothing over $10
