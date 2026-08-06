@@ -69,7 +69,14 @@ function Plotted({ stops, candidates, activeId, onSelect }: PlottedProps) {
     <>
       <Map
         mapId={mapsMapId()}
-        colorScheme="DARK"
+        // LIGHT, not DARK, and this was decided by looking at it. Google's dark
+        // scheme against the ink ground gave a map you could not read: the
+        // labels sit a few percent off the page background and the whole well
+        // reads as a void. A light map is also the more honest object here --
+        // the poster world puts paper wherever there is something to read, and
+        // a map is something to read. It sits in the ink sheet as an inset
+        // plate, which is what the no-key fallback is literally called.
+        colorScheme="LIGHT"
         defaultCenter={SF_CENTER}
         defaultZoom={13}
         gestureHandling="greedy"

@@ -100,9 +100,13 @@ change, never a fade.
 
 ## The map
 
-Google's tiles arrive in Google's visual world. The tile container is pulled toward
-the poster palette with a filter and an ink field at `multiply`; markers, route and
-labels render above that field, unfiltered, so nothing the user has to read is tinted.
+Google's tiles arrive in Google's visual world, and the honest way to sit them in
+this one is as an inset plate rather than a tinted layer. `colorScheme` is LIGHT:
+the map is paper, like every other surface here that carries something to read.
+Dark was tried first and looked at, and Google's dark scheme against the ink ground
+produced a map whose labels sat a few percent off the page background -- the whole
+well read as a void. Route and markers use the poster inks directly, so the only
+thing overlaid on the tiles is information.
 When `VITE_GOOGLE_MAPS_API_KEY` is absent the region becomes a printed plate: the
 stops listed in billing order with their coordinates in Courier Prime, which is
 information the map would have carried anyway. It is a degraded surface, not a
