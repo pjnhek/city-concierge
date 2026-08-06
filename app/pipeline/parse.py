@@ -101,16 +101,34 @@ class ParsedRequest(BaseModel):
     slots: list[ParsedSlot] = Field(default_factory=list)
 
 
-def resolve_start_time(hint: TimeHint | None, now: datetime) -> datetime:
+def resolve_start_time(
+    hint: TimeHint | None, now: datetime, prior_start: datetime | None = None
+) -> datetime:
     """Turn a hint into an absolute local datetime.
 
     A bare wall-clock time earlier in the day than `now` means tomorrow: at
     22:00 on Friday, "let's get brunch at 11" is Saturday. Only applied when
     the model gave no explicit day offset, so it can never override an intent
     the user actually stated.
+
+    `prior_start` is the time the user's EXISTING plan starts, and it is used
+    only when a refinement turn mentions no time at all. Without it, "keep the
+    dinner spot but find somewhere quieter for drinks" fell through to
+    `now + 30 minutes` and silently relocated the whole evening: a Thursday
+    19:00 dinner became a Wednesday 13:00 one, the bar slot then found a cafe
+    because bars are shut at 14:30, and the only trace was a caveat saying the
+    kept restaurant "may not be open at the time this itinerary now starts".
+    Found by the phase-05 e2e evals, where both refinement turns failed
+    `temporal_coherence` on every run.
+
+    A stated time still wins, so "actually, let's go tonight instead" works.
+    And a prior start that has already passed is NOT inherited -- re-planning
+    an evening into the past is worse than moving it.
     """
     local_now = now.astimezone(CITY_TZ)
     if hint is None:
+        if prior_start is not None and prior_start > now:
+            return prior_start.astimezone(CITY_TZ)
         return local_now + timedelta(minutes=DEFAULT_START_DELAY_MIN)
 
     start = local_now.replace(
@@ -325,8 +343,16 @@ def to_plan_spec(
     if budget is not None:
         constraints = constraints.model_copy(update={"walking_budget_m": budget})
 
+    # The time the plan being refined actually starts. Read from the first
+    # stop rather than carried on the Itinerary, because `Itinerary` is
+    # deliberately {constraints, stops, narrative} and widening it for a
+    # scheduling field is the door the graph state came back through in v1.
+    prior_start = next(
+        (stop.arrival_time for stop in (prior.stops if prior else []) if stop.arrival_time),
+        None,
+    )
     return PlanSpec(
-        start_time=resolve_start_time(parsed.start_time, now),
+        start_time=resolve_start_time(parsed.start_time, now, prior_start),
         constraints=constraints,
         slots=slots,
     )

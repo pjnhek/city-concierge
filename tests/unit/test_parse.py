@@ -49,6 +49,43 @@ class TestResolveStartTime:
         expected = now.astimezone(CITY_TZ) + timedelta(minutes=DEFAULT_START_DELAY_MIN)
         assert result == expected
 
+    def test_a_refinement_that_names_no_time_keeps_the_plans_own_time(self):
+        """The user said "7pm tomorrow" once. They should not have to say it again.
+
+        Without this, "keep the dinner spot but find somewhere quieter for
+        drinks" fell through to now + 30 minutes and moved a Thursday 19:00
+        dinner to Wednesday 13:00. The bar slot then found a CAFE, because
+        bars are shut at 14:30, and the only trace was a caveat saying the kept
+        restaurant "may not be open at the time this itinerary now starts".
+        Found by the phase-05 e2e evals: both refinement turns failed
+        temporal_coherence on every single run.
+        """
+        now = datetime(2026, 8, 12, 12, 30, tzinfo=CITY_TZ)  # Wednesday lunchtime
+        prior_start = datetime(2026, 8, 13, 19, 0, tzinfo=CITY_TZ)  # Thursday 19:00
+
+        assert resolve_start_time(None, now, prior_start) == prior_start
+
+    def test_a_stated_time_still_beats_the_plans_own_time(self):
+        # "actually, let's go tonight instead" has to win, or a refinement
+        # could never move an evening at all.
+        now = datetime(2026, 8, 12, 12, 30, tzinfo=CITY_TZ)
+        prior_start = datetime(2026, 8, 13, 19, 0, tzinfo=CITY_TZ)
+        hint = TimeHint(day_offset=0, hour=20, minute=0)
+
+        result = resolve_start_time(hint, now, prior_start)
+
+        assert result == datetime(2026, 8, 12, 20, 0, tzinfo=CITY_TZ)
+
+    def test_a_prior_time_that_has_already_passed_is_not_inherited(self):
+        # Re-planning an evening into the past is worse than moving it: every
+        # opening-hours check would then be answered for a time nobody can go.
+        now = datetime(2026, 8, 12, 22, 0, tzinfo=CITY_TZ)
+        prior_start = datetime(2026, 8, 12, 19, 0, tzinfo=CITY_TZ)  # three hours ago
+
+        result = resolve_start_time(None, now, prior_start)
+
+        assert result == now + timedelta(minutes=DEFAULT_START_DELAY_MIN)
+
     def test_hint_resolves_to_absolute_local_time(self):
         # A same-day hint later than "now" applies directly, no rollover.
         now = datetime(2026, 8, 5, 10, 0, tzinfo=CITY_TZ)  # Wednesday 10:00
@@ -226,6 +263,50 @@ class TestToPlanSpec:
         spec = to_plan_spec(parsed, prior, NOW)
 
         assert spec.slots[0].keep_place_id == VALID_PID
+
+    def test_a_refinement_inherits_the_start_time_from_the_prior_itinerary(self):
+        # End to end through `to_plan_spec`, not just `resolve_start_time`:
+        # the prior start is read off the first stop that has an arrival time,
+        # so an Itinerary that never gained a scheduling field of its own
+        # still carries the answer.
+        when = datetime(2026, 8, 13, 19, 0, tzinfo=CITY_TZ)
+        prior = Itinerary(
+            stops=[
+                Stop(
+                    slot=0,
+                    place_id=VALID_PID,
+                    name="Dinner",
+                    rationale="r",
+                    source="google_places",
+                    arrival_time=when,
+                )
+            ]
+        )
+        parsed = ParsedRequest(slots=[_slot(keep_existing=True)])  # no start_time
+
+        spec = to_plan_spec(parsed, prior, NOW)
+
+        assert spec.start_time == when
+
+    def test_a_prior_itinerary_with_no_arrival_times_falls_back_to_now(self):
+        # A prior state that was never scheduled has nothing to inherit; the
+        # default has to still apply rather than raise or produce None.
+        prior = Itinerary(
+            stops=[
+                Stop(
+                    slot=0,
+                    place_id=VALID_PID,
+                    name="Dinner",
+                    rationale="r",
+                    source="google_places",
+                )
+            ]
+        )
+        parsed = ParsedRequest(slots=[_slot(keep_existing=True)])
+
+        spec = to_plan_spec(parsed, prior, NOW)
+
+        assert spec.start_time == resolve_start_time(None, NOW)
 
     def test_keep_existing_matches_by_slot_index_not_position(self):
         # Two prior stops; the refinement turn only asks to keep slot 1. The

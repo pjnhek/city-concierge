@@ -54,6 +54,12 @@ Rules that matter:
   said something about money, and never write a number above 4.
 - `start_time` is a day offset plus a wall-clock time. `day_offset` is 0 for
   today and 1 for tomorrow. Never try to work out a calendar date.
+- When the user names a part of the day but no clock time, use these hours:
+  morning 9, brunch 11, lunch 12, afternoon 15, evening 19, tonight 19, late
+  night 22. "Tomorrow morning" is day_offset 1 hour 9 -- NOT hour 0. A
+  midnight start is read literally by the opening-hours filter, so it plans
+  breakfast for the middle of the night and then reports that nothing was
+  open.
 - Leave anything the user did not say as null. Do not infer a neighborhood
   from a cuisine, or a budget from a vibe.
 
@@ -118,6 +124,7 @@ def render_parse_user_prompt(
         message.strip(),
     ]
     if prior and prior.stops:
+        starts_at = next((s.arrival_time for s in prior.stops if s.arrival_time), None)
         parts += [
             "",
             "They already have this itinerary, and are refining it:",
@@ -126,6 +133,14 @@ def render_parse_user_prompt(
                 + (f" ({stop.primary_type})" if stop.primary_type else "")
                 for stop in prior.stops
             ),
+        ]
+        if starts_at is not None:
+            parts += [
+                "",
+                f"It currently starts {starts_at.astimezone(CITY_TZ):%A at %H:%M}. Leave",
+                "start_time null unless they ask to MOVE it; the server keeps that time.",
+            ]
+        parts += [
             "",
             "Keep the same slots in the same order. Set keep_existing: true on every",
             "slot they did not ask you to change.",

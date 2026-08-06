@@ -398,6 +398,72 @@ def test_constraints_satisfied_skips_a_constraint_the_ladder_already_reported(
     assert validate.constraints_satisfied(itinerary, relaxed) == 1.0
 
 
+def test_category_compliance_skips_a_slot_whose_category_names_no_family() -> None:
+    """`attraction` is one of six categories `parse` can emit and names no family.
+
+    The runtime guard learned to abstain on an uninterpretable category; these
+    two offline scorers did not, so every itinerary containing an `attraction`
+    or `other` slot was marked down. Live, "an art museum tomorrow afternoon,
+    then get coffee" returned the Asian Art Museum followed by a coffee shop
+    and scored 0.5 on both -- a false violation on a flawless answer.
+    """
+    itinerary = Itinerary(
+        constraints=UserConstraints(requested_primary_types=["attraction", "cafe"]),
+        stops=[
+            _stop("ChIJtest_p1_aaaaaaaa", primary_type="Art museum", slot=0),
+            _stop("ChIJtest_p2_aaaaaaaa", primary_type="Coffee Shop", slot=1),
+        ],
+    )
+    assert validate.category_compliance(itinerary) == 1.0
+    assert validate.category_compliance_strict(itinerary) == 1.0
+
+
+def test_category_compliance_abstains_when_no_slot_can_be_interpreted() -> None:
+    # Nothing was measured, so there is no score to report. Returning 1.0 here
+    # would claim a clean sheet on evidence nobody collected.
+    itinerary = Itinerary(
+        constraints=UserConstraints(requested_primary_types=["attraction"]),
+        stops=[_stop("ChIJtest_p1_aaaaaaaa", primary_type="Art museum")],
+    )
+    assert validate.category_compliance(itinerary) is None
+    assert validate.category_compliance_strict(itinerary) is None
+
+
+def test_an_uninterpretable_slot_does_not_hide_a_real_mismatch_elsewhere() -> None:
+    # Skipping the unreadable slot must not skip the readable one with it.
+    itinerary = Itinerary(
+        constraints=UserConstraints(requested_primary_types=["attraction", "cafe"]),
+        stops=[
+            _stop("ChIJtest_p1_aaaaaaaa", primary_type="Art museum", slot=0),
+            _stop("ChIJtest_p2_aaaaaaaa", primary_type="Pizza Restaurant", slot=1),
+        ],
+    )
+    assert validate.category_compliance(itinerary) == pytest.approx(0.5)
+
+
+def test_a_short_itinerary_still_dilutes_when_a_readable_slot_was_measured() -> None:
+    # Two slots requested, one stop committed. The measurable slot passes, but
+    # the missing stop must still cost, or a run could drop stops and score
+    # 1.0 on what remains.
+    itinerary = Itinerary(
+        constraints=UserConstraints(requested_primary_types=["cafe", "attraction"]),
+        stops=[_stop("ChIJtest_p1_aaaaaaaa", primary_type="Coffee Shop", slot=0)],
+    )
+    assert validate.category_compliance(itinerary) == pytest.approx(0.5)
+
+
+def test_a_short_itinerary_whose_only_measurable_slot_is_missing_abstains() -> None:
+    # The mirror image: the one stop present sits in an unreadable slot, so
+    # nothing about categories was measured at all. Abstaining is the honest
+    # answer -- scoring 0.5 would attribute a category failure to a slot we
+    # cannot read, and the missing stop is `stop_count_satisfied`'s to report.
+    itinerary = Itinerary(
+        constraints=UserConstraints(requested_primary_types=["attraction", "cafe"]),
+        stops=[_stop("ChIJtest_p1_aaaaaaaa", primary_type="Art museum", slot=0)],
+    )
+    assert validate.category_compliance(itinerary) is None
+
+
 def test_a_softened_query_relaxes_no_scored_constraint(patch_db) -> None:
     # Only `radius` and `price` give up something this scorer measures.
     # `specificity` rewrites the query text and `slot_dropped` removes the
@@ -806,7 +872,7 @@ def test_itinerary_violations_reports_failed_checks_in_order(monkeypatch) -> Non
     monkeypatch.setattr(validate, "temporal_coherence", lambda i: 0.0)
     monkeypatch.setattr(validate, "geographic_coherence", lambda i: 0.5)
     monkeypatch.setattr(validate, "walking_budget_respected", lambda i: 0.0)
-    monkeypatch.setattr(validate, "constraints_satisfied", lambda i: 0.5)
+    monkeypatch.setattr(validate, "constraints_satisfied", lambda i, *_a: 0.5)
     monkeypatch.setattr(validate, "rationale_stop_alignment", lambda i: 0.0)
     itinerary = Itinerary(stops=[_stop("ChIJtest_p1_aaaaaaaa")])
     assert validate.itinerary_violations(itinerary) == [
@@ -849,7 +915,7 @@ def test_itinerary_violations_abstain_is_not_a_violation(monkeypatch) -> None:
     monkeypatch.setattr(validate, "temporal_coherence", lambda i: 1.0)
     monkeypatch.setattr(validate, "geographic_coherence", lambda i: 1.0)
     monkeypatch.setattr(validate, "walking_budget_respected", lambda i: 1.0)
-    monkeypatch.setattr(validate, "constraints_satisfied", lambda i: 1.0)
+    monkeypatch.setattr(validate, "constraints_satisfied", lambda i, *_a: 1.0)
     monkeypatch.setattr(validate, "rationale_stop_alignment", lambda i: 1.0)
     itinerary = Itinerary(stops=[])
     assert validate.itinerary_violations(itinerary) == []
@@ -870,7 +936,7 @@ def test_itinerary_violations_fails_open_on_db_error(monkeypatch) -> None:
     monkeypatch.setattr(validate, "temporal_coherence", lambda i: 1.0)
     monkeypatch.setattr(validate, "geographic_coherence", lambda i: 1.0)
     monkeypatch.setattr(validate, "walking_budget_respected", lambda i: 1.0)
-    monkeypatch.setattr(validate, "constraints_satisfied", lambda i: 1.0)
+    monkeypatch.setattr(validate, "constraints_satisfied", lambda i, *_a: 1.0)
     monkeypatch.setattr(validate, "rationale_stop_alignment", lambda i: 1.0)
     itinerary = Itinerary(stops=[_stop("ChIJtest_p1_aaaaaaaa")])
     assert validate.itinerary_violations(itinerary) == []

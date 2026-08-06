@@ -390,6 +390,35 @@ def constraints_satisfied(
     return satisfied / total
 
 
+def _category_score(itinerary: Itinerary, *, strict: bool) -> float | None:
+    """Positional per-slot category score, shared by both scorers.
+
+    A slot whose requested category cannot be interpreted is SKIPPED, exactly
+    as `category_mismatched_slots` skips it. The runtime guard was given that
+    rule when "ramen" turned out to produce a permanent false violation
+    `repair` could never clear; these two offline scorers kept the old one, so
+    every `attraction` or `other` slot scored as a mismatch -- and those are
+    two of the six categories `parse` can emit. Live, "an art museum tomorrow
+    afternoon, then get coffee" returned the Asian Art Museum followed by a
+    coffee shop, a flawless answer, and scored 0.5 on both.
+
+    Length mismatches still dilute the score: `denom` counts every slot AND
+    every stop, so the pipeline cannot game it by over- or under-committing.
+    Only positions inside the overlap can be skipped as uninterpretable.
+    """
+    requested = itinerary.constraints.requested_primary_types
+    if not requested:
+        return 1.0
+    rule = category_matches_strict if strict else category_matches
+    overlap = min(len(requested), len(itinerary.stops))
+    denom = max(len(requested), len(itinerary.stops))
+    scored = [i for i in range(overlap) if _is_interpretable(requested[i], strict=strict)]
+    if not scored:
+        return None
+    matches = sum(1 for i in scored if rule(requested[i], itinerary.stops[i]))
+    return (matches + (overlap - len(scored))) / denom
+
+
 def category_compliance(itinerary: Itinerary) -> float | None:
     """Per-slot category match between requested slots and committed stops.
 
@@ -423,42 +452,30 @@ def category_compliance(itinerary: Itinerary) -> float | None:
     """
     if not itinerary.stops:
         return None  # abstain — zero-stop runs carry no category signal; excluded from aggregation
-    requested = itinerary.constraints.requested_primary_types
-    if not requested:
-        return 1.0
-    overlap = min(len(requested), len(itinerary.stops))
-    denom = max(len(requested), len(itinerary.stops))
-    matches = sum(
-        1
-        for i in range(overlap)
-        if category_matches(requested[i], itinerary.stops[i])
-    )
-    return matches / denom
+    return _category_score(itinerary, strict=False)
 
 
-def category_compliance_strict(itinerary: Itinerary) -> float:
+def category_compliance_strict(itinerary: Itinerary) -> float | None:
     """Strict per-slot category match between requested keywords and stops.
 
-    Pure function of itinerary: no DB access. Abstains with 1.0 when the user
-    did not name category slots and fail-opens with 1.0 when no stops were
-    committed. Mapped keywords use exact Title Case primary_type membership;
-    unmapped keywords fall back to the same family-level comparison used by
-    category_compliance so strict scoring is never worse than family scoring
-    for requests outside the lookup table.
+    Pure function of itinerary: no DB access. Returns 1.0 when the user named
+    no category slots and fail-opens with 1.0 when no stops were committed.
+    Mapped cuisine keywords use exact Title Case primary_type membership;
+    everything else falls back to the same family comparison
+    `category_compliance` uses, so strict scoring is never *worse* than family
+    scoring for requests outside the lookup table.
+
+    Abstains (None) when no slot's category can be interpreted at all, for the
+    same reason `category_compliance` does. The return type widened from
+    `float` to `float | None` to say so; `itinerary_violations` and
+    `_scalar` both already treat None as "abstained, not a violation".
     """
     requested = itinerary.constraints.requested_primary_types
     if not requested:
         return 1.0
     if not itinerary.stops:
         return 1.0
-    overlap = min(len(requested), len(itinerary.stops))
-    denom = max(len(requested), len(itinerary.stops))
-    matches = sum(
-        1
-        for i in range(overlap)
-        if category_matches_strict(requested[i], itinerary.stops[i])
-    )
-    return matches / denom
+    return _category_score(itinerary, strict=True)
 
 
 def is_rationale_aligned(stop: Stop) -> bool:
@@ -518,8 +535,16 @@ def rationale_stop_alignment(itinerary: Itinerary) -> float:
     return matches / len(itinerary.stops)
 
 
-def itinerary_violations(itinerary: Itinerary) -> list[str]:
+def itinerary_violations(
+    itinerary: Itinerary, relaxations: list[Relaxation] | None = None
+) -> list[str]:
     """Return the list of check names that fell below their threshold.
+
+    `relaxations` is optional and does the same job it does in `validate`: a
+    compromise the ladder reported to the user is out of scope for
+    `constraints_satisfied` rather than a failure of it. Offline callers that
+    have the retrieval result should pass it; the default keeps the original
+    signature working.
 
     Fails open on DB errors: if a check that needs DB access can't reach the
     database, it is skipped rather than treated as a violation. In v1 this ran
@@ -559,7 +584,8 @@ def itinerary_violations(itinerary: Itinerary) -> list[str]:
     _try("temporal_coherence", temporal_coherence)
     _try("geographic_coherence", geographic_coherence)
     _try("walking_budget_respected", walking_budget_respected)
-    _try("constraints_satisfied", constraints_satisfied)
+    relaxed_by_slot = relaxed_constraints_by_slot(relaxations)
+    _try("constraints_satisfied", lambda it: constraints_satisfied(it, relaxed_by_slot))
     _try("rationale_stop_alignment", rationale_stop_alignment)
     return failed
 

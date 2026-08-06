@@ -12,8 +12,9 @@ Four queries, chosen so that each one can only pass for the right reason:
   ordinary       a plain request that should just work
   refinement     a second turn that must change ONE slot and keep the other
   constrained    over-constrained on purpose; MUST report what it relaxed
-  impossible     unsatisfiable on the never-relaxed axes; MUST return no
-                 itinerary and say why, rather than inventing something
+  impossible     as close to unanswerable as the corpus gets; MUST either
+                 return nothing and say why, or return a fallback it openly
+                 labels as one. What it may never do is answer silently.
 
 Targets (from rebuild_plan/04-pipeline-backend.md): at most 3 model calls per
 request, p50 under 6 s end to end, first SSE event under 1 s.
@@ -135,12 +136,30 @@ def _check_constrained(outcome: Outcome) -> None:
 
 
 def _check_impossible(outcome: Outcome) -> None:
-    if outcome.stops:
-        outcome.failures.append(
-            f"invented {outcome.stops} stop(s) for an unsatisfiable request"
-        )
+    """Either nothing, or something the answer openly labels as a compromise.
+
+    This used to demand zero stops. It passed for the wrong reason: the only
+    two rows in the corpus that are vegetarian, dessert-family and open at
+    03:00 carry those facets in Google's `types[]` array rather than in
+    `primary_type`, and `category_matches` read `primary_type` alone -- so the
+    stop was dropped as a category violation. The same misreading was deleting
+    801 rows' worth of perfectly good stops elsewhere, and fixing it let this
+    one through.
+
+    So the bar is what it should always have been: a request this constrained
+    may be answered with a fallback, but the answer has to SAY it is a
+    fallback. Silence is the failure, not the recommendation. (Product call,
+    2026-08-06, put to the user with the corpus evidence; see PROGRESS.md.)
+    """
     if not (outcome.caveats or outcome.narrative.strip()):
         outcome.failures.append("returned nothing and explained nothing")
+        return
+    if outcome.stops and not outcome.caveats:
+        outcome.failures.append(
+            f"returned {outcome.stops} stop(s) for a near-impossible request with no "
+            "caveat; an unlabelled fallback is exactly the silent compromise the "
+            "ladder exists to prevent"
+        )
 
 
 def _check_refinement(outcome: Outcome, previous: Outcome) -> None:
