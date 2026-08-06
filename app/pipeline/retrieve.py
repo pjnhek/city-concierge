@@ -312,12 +312,6 @@ def get_details_many(place_ids: list[str]) -> dict[str, PlaceDetails]:
 #     genuinely does want nearest-first.
 # ---------------------------------------------------------------------------
 
-# Fallback anchor when a request names no neighborhood: the centre of the
-# corpus, computed once per process rather than hard-coded, so it stays right
-# if the ingest area ever changes.
-_CORPUS_CENTER_SQL = "SELECT AVG(latitude) AS lat, AVG(longitude) AS lng FROM places_raw"
-
-
 def neighborhood_center(neighborhood: str) -> tuple[float, float] | None:
     """Centroid of the places in a neighborhood, or None if it matches nothing.
 
@@ -344,15 +338,11 @@ def neighborhood_center(neighborhood: str) -> tuple[float, float] | None:
     return (float(rows[0]["lat"]), float(rows[0]["lng"]))
 
 
-def corpus_center() -> tuple[float, float] | None:
-    rows = _execute(_CORPUS_CENTER_SQL, [])
-    if not rows or rows[0]["lat"] is None:
-        return None
-    return (float(rows[0]["lat"]), float(rows[0]["lng"]))
-
-
 # Terms that bind the one dietary column places_raw has, `serves_vegetarian`.
-_VEGETARIAN_TERMS: frozenset[str] = frozenset(
+# Public alongside ENFORCEABLE_DIETARY below: the offline eval's reference
+# sets have to reproduce the same structural gate retrieval applied, and a
+# second hand-written copy of this list is how the two would drift.
+VEGETARIAN_TERMS: frozenset[str] = frozenset(
     {"vegan", "vegetarian", "plant-based", "plant based"}
 )
 
@@ -406,7 +396,7 @@ def _base_filters(spec: PlanSpec, slot: SlotSpec, eta: datetime) -> SearchFilter
         filters = filters.model_copy(
             update={"min_user_rating_count": constraints.min_user_rating_count}
         )
-    if any(term.lower() in _VEGETARIAN_TERMS for term in slot.dietary):
+    if any(term.lower() in VEGETARIAN_TERMS for term in slot.dietary):
         filters = filters.model_copy(update={"serves_vegetarian": True})
     # Shared with `validate.category_matches` via `family_for_request`. This
     # used to be a private bare-name lookup here, which meant retrieval and
@@ -548,11 +538,28 @@ async def retrieve_candidates(spec: PlanSpec) -> RetrievalResult:
     )
     vectors = dict(zip(wanted, embeddings, strict=True))
 
-    anchor = None
+    # An anchor is only ever a place the USER put on the map: the neighborhood
+    # they named, or (below) the first stop we picked for them. There is
+    # deliberately no fallback centre.
+    #
+    # There used to be one -- the mean of every place's coordinates -- and it
+    # was a silent geographic filter on every request that named no
+    # neighborhood. `geo_scopes` starts at the tightest ring, so with no
+    # neighborhood the FIRST rung became a 1 km circle around that centroid,
+    # which lands in Mission Bay and holds 82 of the corpus's 5,855 places.
+    # The rung returned eight of them, cleared `min_candidates`, and the ladder
+    # stopped -- so the narrowing was never a relaxation and never earned a
+    # caveat. "I want to see an art museum" came back with an American
+    # restaurant on Illinois Street, described as having "a nice cultural
+    # feel", while 197 museums and galleries sat outside the ring. Found by
+    # the phase-05 retrieval evals, and confirmed against the live pipeline.
+    #
+    # A request that names no neighborhood has not asked for a tight ring, so
+    # its first slot searches the city. Compactness is still handled, by the
+    # real anchor: slots 1..n hang off slot 0's pick.
+    anchor: tuple[float, float] | None = None
     if spec.constraints.neighborhood:
         anchor = await asyncio.to_thread(neighborhood_center, spec.constraints.neighborhood)
-    if anchor is None:
-        anchor = await asyncio.to_thread(corpus_center)
 
     candidates: dict[int, list[Candidate]] = {}
     relaxations: list[Relaxation] = []
@@ -637,8 +644,8 @@ __all__ = [
     "ALLOWED_EMBEDDING_TABLES",
     "PlaceDetails",
     "PlaceHit",
+    "VEGETARIAN_TERMS",
     "_VIEW_FOR_TABLE",
-    "corpus_center",
     "get_details",
     "get_details_many",
     "nearby",
