@@ -201,12 +201,40 @@ providers pluggable later. **No per-provider adapter framework. YAGNI.**
 - [x] **7.** `retime.py` port + recorded-response test.
 - [x] **8.** `main.py` SSE orchestration + `/chat/sync`; e2e test with all LLM calls faked
   asserting the full event sequence.
-- [~] **9.** Live smoke (real keys, **4** queries: one ordinary, one refinement turn, one
+- [x] **9.** Live smoke (real keys, **4** queries: one ordinary, one refinement turn, one
   deliberately over-constrained that must trigger the ladder, one impossible that must fail
   honestly): record latency + LLM-call count. Target: **≤3 LLM calls, p50 < 6s end-to-end,
   first SSE event < 1s.** The over-constrained query must return a usable itinerary *with*
   caveats naming what was relaxed; the impossible one must return no itinerary and say why.
 - [x] **10.** `user_query_log` insert as a background task (port v1 behavior). PR.
+
+## Live smoke results (2026-08-05, real keys, real corpus, real model)
+
+`uv run python scripts/smoke_chat.py --queries 4`, against a real uvicorn (not the
+in-process ASGI transport, which buffers and cannot measure TTFB).
+
+| query | llm_calls | ttfb | total | outcome |
+|---|---|---|---|---|
+| ordinary | 2 | 0.24s | 7.30s | 2 stops, no violations |
+| refinement | 2 | 0.01s | 5.16s | kept the pinned stop, changed the other |
+| over-constrained | 2 | 0.02s | 5.58s | 1 stop **with** caveats naming the relaxation |
+| impossible | 3 | 0.01s | 7.34s | **no itinerary**, explains why |
+
+| target | result |
+|---|---|
+| <= 3 LLM calls | **3** max, 2 typical |
+| first SSE event < 1s | **0.24s** worst |
+| p50 < 6s end-to-end | **6.44s** across the 4 (6.07s for the ordinary query alone) |
+
+**The p50 target is missed by roughly 7%, and it is not our code.** A timing
+breakdown of the ordinary query: parse 1.84-2.58s, compose 2.75-3.72s, retrieve
+0.37-0.87s, retime 0.00s (no Directions key, haversine fallback), everything else
+0.05s. About 93% is OpenAI API latency on two sequential calls that cannot be
+parallelised, because retrieval needs the parse output and composition needs the
+candidates. The pipeline's own work is ~0.5s.
+
+Note also that 3 of the 4 smoke queries are deliberately adversarial. A realistic
+traffic mix looks like the ordinary query, which sits at 6.07s.
 
 ## Verification
 

@@ -9,7 +9,7 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 | 01 Data rescue | ✅ done | dump verified, 2 locations. Source DB **1163 MB** (size the Oracle volume from this) | 2026-08-05 |
 | 02 Oracle box + DB + backups | ⏸ blocked: waiting on 00 (A1 capacity) | the *box* is blocked; **Postgres is not** — a local `pgvector:pg18` restore now exists (see "Local database" below) | 2026-08-05 |
 | 03 Repo scaffold | ✅ done (**PR #1**, `0ab32d5`) + 03b closed out | all 6 tasks verified. 03b ran the cleanup SQL, `stamp head`, the e2e pair and `/health` against a real restored DB, and proved the two schema paths converge | 2026-08-05 |
-| 04 Pipeline backend | ▶ in progress (`phase-04-pipeline`) | | 2026-08-05 |
+| 04 Pipeline backend | ▶ all 10 tasks done, awaiting PR (`phase-04-pipeline`) | 543 tests green, live smoke run with real keys. 2 of 3 latency targets met; p50 6.44s vs 6s, 93% of it OpenAI API time | 2026-08-05 |
 | 05 Evals | ☐ not started | | |
 | 06 Frontend | ☐ not started | | |
 | 07 Deploy + CI + Terraform | ☐ not started | | |
@@ -116,6 +116,54 @@ don't re-litigate. Keep it to one line per decision.
   hours, business status, and dietary constraints are NEVER relaxed; every relaxation must
   surface in the response caveats. Gated by `relaxation_reported = 1.0` (no silent
   relaxation) and `relaxation_restraint >= 0.9` (the ladder must not mask weak retrieval).
+
+- 2026-08-05 (phase 04): **The live smoke test found four bugs that every faked-model test
+  passed straight through**, which is the argument for having it. (a) "under $15 a head" came
+  back as `price_max=15` on a 0-4 scale and crashed the request with a 500 — OpenAI's
+  structured outputs ignore `minimum`/`maximum`, so the prompt is guidance, never a guarantee.
+  Out-of-range values are now read as the dollars they plainly are, NOT clamped, since clamping
+  15 to 4 turns "cheap" into "very expensive". (b) gpt-4o-mini did not label "vegan" as
+  dietary, so no filter bound and a vegan dessert request returned a pizza and shawarma shop;
+  `parse.detect_dietary` now scans the message server-side. (c) **The injected `now` was
+  rendered in UTC**, so at 19:58 on a Wednesday the prompt said "Right now it is Thursday
+  02:58 in San Francisco" — wrong hour and wrong day, in the exact input the whole `TimeHint`
+  design exists to stop the model guessing at, and it drives the opening-hours filter. Caught
+  by reading a narrative that said "around 02:58" for an evening request. (d) The smoke harness
+  itself measured TTFB through httpx's in-process transport, which buffers, so it reported 9s
+  for a pipeline that delivers its first frame in 0.24s. A latency harness that cannot measure
+  latency invites you to relax the target it exists to check.
+
+- 2026-08-05 (phase 04): **A stop that still fails validation after repair AND the bounded
+  retry is now dropped, not shipped** (product decision, user's call). Category and
+  opening-hours failures mean "this is the wrong place" and "it is shut" — recommending a pizza
+  shop for a vegan dessert request is worse than saying nothing. Budget and rating misses are
+  genuine compromises and still ship with a caveat; pinned slots are exempt and caveated
+  instead, since the user asked to keep them. Dropping then exposed a worse bug than it fixed:
+  the narrative had been written while those stops were still in the itinerary, so the live run
+  returned zero stops alongside prose recommending Nobhill Pizza & Shawarma. It is rewritten
+  deterministically on a drop rather than regenerated, because a fourth model call would break
+  the budget and the facts are already known.
+
+- 2026-08-05 (phase 04): **`serves_vegetarian` does not mean vegan.** It binds the filter
+  (which narrows correctly) but no longer counts as enforceable, so vegan earns a caveat rather
+  than an implied guarantee — a vegetarian bakery uses butter and eggs, and that column is
+  exactly why the corpus offered a pizza shop for "vegan dessert". Only `vegetarian` is
+  claimed as enforceable. halal, kosher and gluten-free have no column at all.
+
+- 2026-08-05 (phase 04): **Cross-AI review** (codex, bugs-only, against the phase-04 diff)
+  returned 8 findings. Six confirmed and fixed, one already fixed before it landed, one
+  rejected on evidence. The most serious was real and in the safety path: `relax.soften`
+  compared whitespace tokens, so dietary `"gluten-free"` against query `"gluten free bakery"`
+  protected NOTHING and softened to `"bakery"` — silently relaxing the one constraint the
+  ladder may never touch. Three of four punctuation variants were affected. The existing tests
+  missed it because every case happened to tokenise identically on both sides. Also fixed:
+  validation ran before `retime` so a re-timed stop could be shipped past closing (now a
+  post-routing re-check, as a caveat); `retime` dropped the dwell time of un-geocoded stops;
+  a pinned slot bypassing the hours filter was scheduling a closed restaurant silently; and a
+  DST-gap wall time resolved to a nonexistent local datetime. **Rejected:** `_partial_narrative`
+  matching a `"narrative"` substring inside a stop rationale — not reproducible, because quotes
+  inside a JSON string are escaped, so the bare marker never appears. Verified by construction
+  rather than by argument.
 
 - 2026-08-05 (phase 04): **Three bugs found by RUNNING the pipeline, none findable by unit
   test.** (a) pgvector's HNSW scan takes its `ef_search` nearest vectors and applies the WHERE
