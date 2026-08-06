@@ -512,3 +512,47 @@ class TestPriceCoercion:
         spec = parse.to_plan_spec(parsed, None, NOW)
         assert spec.constraints.price_level_max == 2
         assert spec.constraints.budget_per_person_max is None
+
+
+class TestNowIsRenderedInCityTime:
+    """Regression: the injected `now` was rendered in UTC.
+
+    The caller passes a UTC instant. Rendering it verbatim told the model
+    "Right now it is Thursday 06 August 2026, 02:58 in San Francisco" when it
+    was 19:58 on the Wednesday -- the wrong hour AND the wrong day, injected
+    into the single input the whole TimeHint design exists to stop the model
+    guessing at. It produced small-hours start times, which then drove the
+    opening-hours filter and the itinerary the user saw.
+
+    Caught by reading a live smoke narrative that said "around 02:58" for an
+    evening request. Every faked-model test passed throughout, because the
+    fake does not read the prompt.
+    """
+
+    def test_an_evening_in_sf_is_not_rendered_as_the_next_morning(self):
+        from app.prompts import render_parse_user_prompt
+
+        # 02:58 UTC on Thursday is 19:58 on Wednesday in San Francisco.
+        utc_now = datetime(2026, 8, 6, 2, 58, tzinfo=timezone.utc)
+        prompt = render_parse_user_prompt("dinner", None, utc_now)
+
+        assert "19:58" in prompt
+        assert "Wednesday" in prompt
+        assert "02:58" not in prompt
+        assert "Thursday" not in prompt
+
+    def test_a_naive_reading_would_have_failed_this(self):
+        # Guards the guard: if someone reverts to strftime on the raw UTC
+        # value, the assertions above must be the thing that fails.
+        from app.prompts import render_parse_user_prompt
+
+        utc_now = datetime(2026, 8, 6, 2, 58, tzinfo=timezone.utc)
+        assert utc_now.strftime("%H:%M") == "02:58"
+        assert "02:58" not in render_parse_user_prompt("dinner", None, utc_now)
+
+    def test_a_time_already_in_city_tz_is_unchanged(self):
+        from app.pipeline.parse import CITY_TZ
+        from app.prompts import render_parse_user_prompt
+
+        local = datetime(2026, 8, 5, 19, 58, tzinfo=CITY_TZ)
+        assert "19:58" in render_parse_user_prompt("dinner", None, local)

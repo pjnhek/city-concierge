@@ -20,9 +20,14 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:  # pragma: no cover
     from app.pipeline.models import Candidate, Itinerary, PlanSpec, Relaxation
+
+# Defined here rather than imported from app.pipeline.parse: parse imports this
+# module, so the reverse import would be a cycle.
+CITY_TZ = ZoneInfo("America/Los_Angeles")
 
 PARSE_SYSTEM_PROMPT = """\
 You turn a request for a night out in San Francisco into a structured plan.
@@ -96,9 +101,18 @@ def render_parse_user_prompt(
     `now` is injected rather than left to the model, which is the entire
     defence against v1's date hallucination: the model never has to know or
     guess what today is.
+
+    It is converted to San Francisco time first. The caller passes a UTC
+    instant, and rendering that verbatim told the model "it is Thursday 02:58
+    in San Francisco" at 19:58 on a Wednesday -- wrong hour AND wrong day, fed
+    into the one input the whole TimeHint design exists to keep it from
+    guessing. It duly produced small-hours start times, which then drove the
+    opening-hours filter. Caught by reading a live smoke narrative that said
+    "around 02:58" for an evening request.
     """
+    local_now = now.astimezone(CITY_TZ)
     parts = [
-        f"Right now it is {now.strftime('%A %d %B %Y, %H:%M')} in San Francisco.",
+        f"Right now it is {local_now.strftime('%A %d %B %Y, %H:%M')} in San Francisco.",
         "",
         "The request:",
         message.strip(),
