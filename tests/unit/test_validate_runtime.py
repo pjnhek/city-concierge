@@ -328,16 +328,54 @@ class TestGeometry:
 
 
 class TestTemporalCoherence:
-    def test_a_closed_stop_is_a_violation_when_the_db_is_reachable(self, monkeypatch):
+    """A closed stop must land on the SLOT that is closed.
+
+    `repair` and `run._drop_unfixable_stops` both skip violations with
+    `slot=None`, so an itinerary-wide `temporal_coherence` score can be
+    neither substituted nor dropped -- which is most of what those two exist
+    for. These tests pin the attribution itself, which nothing did before:
+    the earlier version of the test below asserted only that the check name
+    appeared, which the unattributable fallback satisfies too.
+    """
+
+    def test_a_closed_stop_is_attributed_to_its_own_slot(self, monkeypatch):
         monkeypatch.setattr(validate_module, "constraints_satisfied", lambda _it: 1.0)
         monkeypatch.setattr(validate_module, "temporal_coherence", lambda _it: 0.5)
+        shut = _stop(PID_B, 1, arrival_time=NOW + timedelta(hours=3))
+        monkeypatch.setattr(validate_module, "closed_at_arrival", lambda _stops: [shut])
+        candidates = {0: [_candidate(PID_A)], 1: [_candidate(PID_B)]}
+        it = Itinerary(stops=[_stop(PID_A, 0), shut])
+
+        result = validate(it, _spec(), candidates)
+
+        closed = [v for v in result.violations if v.check == "temporal_coherence"]
+        assert [v.slot for v in closed] == [1], "the drop rule needs the slot"
+        assert result.caveats == []
+
+    def test_a_closure_nobody_can_attribute_is_still_said_out_loud(self, monkeypatch):
+        """The fallback path: we know something is shut, not which.
+
+        The slotless violation it produces cannot be repaired or dropped, so
+        the closed venue ships regardless. Silence would be the one outcome
+        worse than shipping it.
+        """
+        monkeypatch.setattr(validate_module, "constraints_satisfied", lambda _it: 1.0)
+        monkeypatch.setattr(validate_module, "temporal_coherence", lambda _it: 0.5)
+
+        def _blows_up(_stops):
+            raise RuntimeError("db went away between the two queries")
+
+        monkeypatch.setattr(validate_module, "closed_at_arrival", _blows_up)
         candidates = {0: [_candidate(PID_A)], 1: [_candidate(PID_B)]}
         it = Itinerary(
             stops=[_stop(PID_A, 0), _stop(PID_B, 1, arrival_time=NOW + timedelta(hours=3))]
         )
+
         result = validate(it, _spec(), candidates)
-        assert "temporal_coherence" in _checks(result.violations)
-        assert result.caveats == []
+
+        closed = [v for v in result.violations if v.check == "temporal_coherence"]
+        assert [v.slot for v in closed] == [None]
+        assert any("check opening hours" in c for c in result.caveats)
 
 
 # --- slot_in_spec: a stop attributed to a slot the plan never had -------------

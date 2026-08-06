@@ -154,16 +154,13 @@ def test_temporal_returns_one_when_no_arrival_times() -> None:
 
 
 def test_temporal_fractional_when_some_closed(patch_db) -> None:
-    """One coalesced query returns one row per matched stop."""
+    """One coalesced query returns one row per matched stop.
+
+    Rows are keyed by ORDINALITY (1-based), not by place_id -- see
+    `_openness_at_arrival`. The fake mirrors that shape.
+    """
     arrival = datetime(2026, 5, 1, 19, 0, tzinfo=timezone.utc)
-    patch_db(
-        [
-            [
-                {"place_id": "ChIJtest_p1_aaaaaaaa", "is_open": True},
-                {"place_id": "ChIJtest_p2_aaaaaaaa", "is_open": False},
-            ]
-        ]
-    )
+    patch_db([[{"idx": 1, "is_open": True}, {"idx": 2, "is_open": False}]])
     itinerary = Itinerary(
         stops=[
             _stop("ChIJtest_p1_aaaaaaaa", arrival=arrival),
@@ -171,6 +168,30 @@ def test_temporal_fractional_when_some_closed(patch_db) -> None:
         ]
     )
     assert validate.temporal_coherence(itinerary) == 0.5
+
+
+def test_the_same_place_twice_is_judged_at_each_arrival_separately(patch_db) -> None:
+    """Regression: results were keyed by place_id, so two rows collapsed to one.
+
+    A venue that is both a restaurant and a bar can be offered for two slots,
+    and the composer can pick it twice. Keyed by place_id, the 22:00 "closed"
+    row overwrote the 19:00 "open" row (or the reverse, depending on the plan),
+    so `closed_at_arrival` either condemned the open sitting -- and
+    `_drop_unfixable_stops` deleted a perfectly good stop -- or cleared the
+    shut one and shipped it. Found by a cross-AI review, reproduced against the
+    corpus.
+    """
+    same = "ChIJtest_p1_aaaaaaaa"
+    arrival = datetime(2026, 5, 1, 19, 0, tzinfo=timezone.utc)
+    patch_db([[{"idx": 1, "is_open": True}, {"idx": 2, "is_open": False}]])
+    stops = [
+        _stop(same, arrival=arrival),
+        _stop(same, arrival=arrival + timedelta(hours=7)),
+    ]
+
+    shut = validate.closed_at_arrival(stops)
+
+    assert [s.arrival_time for s in shut] == [arrival + timedelta(hours=7)]
 
 
 def test_temporal_treats_missing_row_as_open(patch_db) -> None:

@@ -166,18 +166,30 @@ def detect_dietary(message: str) -> list[str]:
     haystack = " " + re.sub(r"[^a-z0-9]+", " ", message.lower()).strip() + " "
     found: list[str] = []
     for term in DIETARY_TERMS:
-        position = haystack.find(f" {term} ")
-        if position == -1:
-            continue
-        # "non-vegetarian" normalises to "non vegetarian", which contains the
-        # word "vegetarian" and used to register as a REQUIREMENT for it --
-        # binding serves_vegetarian and caveating about a constraint that is
-        # the opposite of what was asked. Found by a cross-AI review.
-        preceding = haystack[:position].split()
-        if preceding and preceding[-1] in _DIETARY_NEGATIONS:
+        # EVERY occurrence, not just the first. "not vegan, but my partner is
+        # vegan" states the requirement twice and negates it once; stopping at
+        # the first hit dropped the constraint entirely, and dropping a dietary
+        # constraint is the one failure this whole function exists to prevent.
+        # A term counts if it appears un-negated ANYWHERE.
+        needle = f" {term} "
+        position = haystack.find(needle)
+        while position != -1:
+            # "non-vegetarian" normalises to "non vegetarian", which contains
+            # the word "vegetarian" and used to register as a REQUIREMENT for
+            # it -- binding serves_vegetarian and caveating about a constraint
+            # that is the opposite of what was asked. Found by a cross-AI
+            # review. Only the immediately preceding word counts: widening the
+            # window trades a false positive (an over-narrow search, which the
+            # caveats surface) for a false negative (a dietary filter that
+            # silently never binds), and that is the wrong trade.
+            preceding = haystack[:position].split()
+            if not preceding or preceding[-1] not in _DIETARY_NEGATIONS:
+                found.append(term)
+                break
             _log.info("ignoring negated dietary term %r in request", term)
-            continue
-        found.append(term)
+            # +1, not +len(needle): consecutive occurrences share the space
+            # between them.
+            position = haystack.find(needle, position + 1)
     return found
 
 

@@ -592,3 +592,22 @@ class TestDietaryNegation:
     def test_a_real_requirement_is_still_found(self, message, expected):
         # The negation guard must not turn the detector off.
         assert parse.detect_dietary(message) == expected
+
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            ("not vegan but my partner is vegan", ["vegan"]),
+            ("no gluten free nonsense, but halal matters", ["halal"]),
+            ("vegan vegan vegan", ["vegan"]),
+        ],
+    )
+    def test_a_later_un_negated_mention_still_counts(self, message, expected):
+        """The negation guard checked only the FIRST occurrence of a term.
+
+        A message that negates a term once and states it again as a real
+        requirement ("not vegan but my partner is vegan") had the whole
+        constraint dropped -- the exact failure the scanner exists to prevent,
+        reintroduced by the fix for the opposite one. A term counts if it
+        appears un-negated anywhere.
+        """
+        assert parse.detect_dietary(message) == expected

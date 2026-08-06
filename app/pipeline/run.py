@@ -372,9 +372,24 @@ async def run_pipeline(
     # the one the user already watched stream.
     best: tuple[Itinerary, ValidationResult] | None = None
 
+    def rank(result: ValidationResult) -> tuple[int, int]:
+        """How bad an attempt is: costly violations first, then the raw count.
+
+        Counting violations alone treats "you gave me one stop instead of two"
+        as exactly equal to "this bar is $5 over budget", so a retry that
+        fixed the missing stop and picked up one budget compromise TIED with
+        the short itinerary and lost the tie-break -- the retry that
+        `RETRY_WORTH_IT` had just paid a model call for was thrown away.
+        `RETRY_WORTH_IT` is already the name for "the itinerary loses a stop
+        unless this is fixed", so it is what ranks first. Found by a cross-AI
+        review.
+        """
+        costly = sum(1 for v in result.violations if v.check in RETRY_WORTH_IT)
+        return costly, len(result.violations)
+
     def remember(it: Itinerary, result: ValidationResult) -> None:
         nonlocal best
-        if best is None or len(result.violations) < len(best[1].violations):
+        if best is None or rank(result) < rank(best[1]):
             best = (it, result)
 
     for attempt in range(MAX_COMPOSE_ATTEMPTS):

@@ -135,61 +135,67 @@ def stop_count_satisfied(itinerary: Itinerary) -> float:
     return 1.0 if len(itinerary.stops) == requested else 0.0
 
 
+def _openness_at_arrival(stops: list[Stop]) -> tuple[list[Stop], list[bool]]:
+    """Is each stop open at its OWN arrival_time. One round-trip for all of them.
+
+    Returns the stops that could be checked (an arrival time is required — we
+    cannot check what we do not know) alongside a verdict per stop, positionally
+    aligned. A place with no hours row counts as open, matching `place_is_open`'s
+    empty-hours behavior: the retrieval filter would not have offered it
+    otherwise.
+
+    The result is keyed by the input array's ORDINALITY, not by `place_id`. The
+    same place can legitimately occupy two slots at two different times — a
+    venue that is both a restaurant and a bar sits in both candidate lists — and
+    a place_id-keyed map collapses its two rows into whichever the planner
+    happened to return last. That silently copies one slot's verdict onto the
+    other: an 18:00 stop inherits a 22:00 "closed" and gets dropped, or a 22:00
+    stop inherits an 18:00 "open" and ships shut. Found by a cross-AI review and
+    reproduced against the corpus.
+
+    Single-sourced rather than written twice so the pre-repair check and the
+    post-routing re-check cannot drift into asking subtly different questions.
+    """
+    checkable = [s for s in stops if s.arrival_time is not None]
+    if not checkable:
+        return [], []
+    with get_conn() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT t.idx,
+                   place_is_open(pr.regular_opening_hours, t.arrival) AS is_open
+              FROM unnest(%s::text[], %s::timestamptz[])
+                   WITH ORDINALITY AS t(place_id, arrival, idx)
+              JOIN places_raw pr ON pr.place_id = t.place_id
+            """,
+            [[s.place_id for s in checkable], [s.arrival_time for s in checkable]],
+        )
+        verdicts = {row["idx"]: bool(row["is_open"]) for row in cur.fetchall()}
+    # ORDINALITY is 1-based. A stop with no row is absent from the JOIN, not
+    # closed.
+    return checkable, [verdicts.get(i, True) for i in range(1, len(checkable) + 1)]
+
+
 def temporal_coherence(itinerary: Itinerary) -> float:
     """1.0 iff every stop is open at its planned arrival_time per place_is_open.
 
     Stops without an arrival_time are skipped (we can't check what we don't
-    know). Stops without hours data are treated as open (matches the SQL
-    helper's empty-hours behavior — the retrieval filter would not have
-    picked them on `must_be_open`).
-
-    Coalesces all stops into one parametrized query via `unnest` so a 5-stop
-    itinerary is one round-trip, not five."""
-    checkable = [s for s in itinerary.stops if s.arrival_time is not None]
+    know). Stops without hours data are treated as open."""
+    checkable, is_open = _openness_at_arrival(itinerary.stops)
     if not checkable:
         return 1.0
-    pids = [s.place_id for s in checkable]
-    arrivals = [s.arrival_time for s in checkable]
-    with get_conn() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-        cur.execute(
-            """
-            SELECT pr.place_id,
-                   place_is_open(pr.regular_opening_hours, t.arrival) AS is_open
-              FROM unnest(%s::text[], %s::timestamptz[]) AS t(place_id, arrival)
-              JOIN places_raw pr ON pr.place_id = t.place_id
-            """,
-            [pids, arrivals],
-        )
-        results = {row["place_id"]: bool(row["is_open"]) for row in cur.fetchall()}
-    # Stops missing from the result (no row) treat as open per docstring.
-    open_count = sum(1 for s in checkable if results.get(s.place_id, True))
-    return open_count / len(checkable)
+    return sum(is_open) / len(checkable)
 
 
 def closed_at_arrival(stops: list[Stop]) -> list[Stop]:
     """Which of these stops is shut at its own arrival_time.
 
-    Shares `temporal_coherence`'s query and its semantics exactly -- one
-    round-trip via `unnest`, and a place with no hours data counts as open,
-    because the retrieval filter would not have offered it otherwise. Split
-    out so the post-routing re-check in `run.py` cannot drift into asking a
-    subtly different question than the check that runs before repair.
+    The same question `temporal_coherence` asks, answered per stop instead of
+    as a fraction: that is what lets `repair` substitute the offender and the
+    drop rule remove it, neither of which can act on an itinerary-wide score.
     """
-    checkable = [s for s in stops if s.arrival_time is not None]
-    if not checkable:
-        return []
-    with get_conn() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-        cur.execute(
-            """
-            SELECT pr.place_id,
-                   place_is_open(pr.regular_opening_hours, t.arrival) AS is_open
-              FROM unnest(%s::text[], %s::timestamptz[]) AS t(place_id, arrival)
-              JOIN places_raw pr ON pr.place_id = t.place_id
-            """,
-            [[s.place_id for s in checkable], [s.arrival_time for s in checkable]],
-        )
-        results = {row["place_id"]: bool(row["is_open"]) for row in cur.fetchall()}
-    return [s for s in checkable if not results.get(s.place_id, True)]
+    checkable, is_open = _openness_at_arrival(stops)
+    return [stop for stop, open_then in zip(checkable, is_open, strict=True) if not open_then]
 
 
 def geographic_coherence(itinerary: Itinerary) -> float:
@@ -503,6 +509,15 @@ _UNVERIFIED_CAVEAT: dict[str, str] = {
     ),
 }
 
+# Said when we know a stop is shut but not WHICH one. The slotless violation
+# that results is unrepairable and undroppable by construction, so the stop
+# ships; the only honest thing left is to say so. Same fail-open-but-loudly
+# rule the DB-backed checks follow everywhere else.
+_UNATTRIBUTED_CLOSURE_CAVEAT = (
+    "One of these places looks closed at the time you would arrive and I could not "
+    "work out which, so please check opening hours before you set out."
+)
+
 
 class ValidationResult(BaseModel):
     """What the guard found, split by what the caller should do about it.
@@ -776,6 +791,7 @@ def validate(
             try:
                 shut = closed_at_arrival(itinerary.stops)
             except Exception:  # noqa: BLE001 - fall back to the itinerary-wide form
+                _log.warning("could not attribute a closure to a stop", exc_info=True)
                 shut = []
             if shut:
                 violations.extend(
@@ -787,6 +803,11 @@ def validate(
                     for stop in shut
                 )
                 continue
+            # The score already told us something is shut, and attribution
+            # just failed. The slotless violation below cannot be repaired or
+            # dropped, so the closed venue ships either way -- say so rather
+            # than let it through in silence. Found by a cross-AI review.
+            caveats.append(_UNATTRIBUTED_CLOSURE_CAVEAT)
         violations.append(Violation(check=name, detail=f"score {score:.2f} below threshold"))
 
     return ValidationResult(violations=violations, caveats=caveats, unverified_checks=unverified)

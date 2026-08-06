@@ -197,14 +197,41 @@ class TestRetryKeepsTheBestAttempt:
         assert result.itinerary.stops[0].place_id == PID_B
 
     async def test_a_tie_keeps_the_attempt_the_user_already_watched_stream(self, stages):
-        # Only the first attempt streams its narrative. On a tie, replacing it
-        # would swap the prose out from under the reader for no gain.
+        # Only the first attempt streams its narrative. On a tie -- the same
+        # violations, of the same severity -- replacing it would swap the
+        # prose out from under the reader for no gain.
         stages["compositions"] = [_itinerary(PID_A), _itinerary(PID_B)]
         stages["validations"] = [_retryable_violation()]
 
         result = await run_pipeline("drinks", None, NOW)
 
         assert result.itinerary.stops[0].place_id == PID_A
+
+    async def test_a_retry_that_trades_a_missing_stop_for_a_compromise_wins(self, stages):
+        """Equal violation COUNTS are not equal outcomes.
+
+        Ranking on count alone put "you only gave me one of the two stops"
+        level with "this bar is $5 over budget", so the retry that fixed the
+        missing stop tied with the short itinerary and lost the tie-break --
+        throwing away the model call `RETRY_WORTH_IT` had just spent. Costly
+        violations (the ones that cost a stop) rank first now. Found by a
+        cross-AI review.
+        """
+        short = ValidationResult(
+            violations=[Violation(check="stop_count_satisfied", slot=None, detail="1 of 2")]
+        )
+        compromise = ValidationResult(
+            violations=[Violation(check="constraints_satisfied", slot=0, detail="over budget")]
+        )
+        stages["compositions"] = [_itinerary(PID_A), _itinerary(PID_B)]
+        # attempt 0 short (twice: repair cannot add a stop), attempt 1 complete
+        # but over budget.
+        stages["validations"] = [short, short, compromise, compromise]
+
+        result = await run_pipeline("drinks", None, NOW)
+
+        assert result.itinerary.stops[0].place_id == PID_B
+        assert result.violations == ["constraints_satisfied"]
 
 
 class TestEventOrder:
