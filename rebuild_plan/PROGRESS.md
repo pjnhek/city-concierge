@@ -11,7 +11,7 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 | 03 Repo scaffold | ✅ done (**PR #1**, `0ab32d5`) + 03b closed out | all 6 tasks verified. 03b ran the cleanup SQL, `stamp head`, the e2e pair and `/health` against a real restored DB, and proved the two schema paths converge | 2026-08-05 |
 | 04 Pipeline backend | ✅ done (**PR #2**, `6afa5d8`) — task 9 stays `[~]`: p50 is the one target not met | 570 tests green. Live smoke: **all 4 checks pass on every run; 2 of 3 targets met** (ttfb 0.24-0.31s ✅, max 3 LLM calls ✅, **p50 6.10-6.45s ❌ vs the 6s target**). The miss is provider drift, proved by re-running the pre-fix commit today: same code, 4.05-4.99s yesterday, 5.60-8.45s today. Three cross-AI review passes, 17 findings, 15 fixed + 2 rejected on evidence | 2026-08-06 |
 | 05 Evals | ✅ done (**PR #3**, `6e609f8`) — task 2 stays `[~]`: the walking-budget gates are the one target not met | 3 layers, **622 tests green** on `main` after the merge. Every gate passes except the two walking-budget checks in layer 2 (**0.769 vs 0.900**), the direct consequence of a product call to report rather than enforce the budget. The evals found **six** phase-04 defects, all confirmed live; the cross-AI review then found **seven** more, four of them in the eval harness itself | 2026-08-06 |
-| 06 Frontend | ☐ not started | | |
+| 06 Frontend | ✅ done (**PR #4**) — task 4 stays `[~]` until the live map is seen | Vite 8 + React 19 + TS + Tailwind v4. **88 frontend tests + 639 backend tests green**, eslint/tsc/build clean, all 17 e2e eval gates pass, smoke 4/4 with all three targets met. Verified live against the real corpus, including the hard path: 9 caveats, a dropped stop, `narrative_replaced` firing. The Google-SDK map path is **not verified** — no browser key existed until this phase and the printed-plate fallback is what ran. Cross-AI review: 3 findings, all real, all fixed | 2026-08-06 |
 | 07 Deploy + CI + Terraform | ☐ not started | | |
 
 Statuses: `☐ not started` · `▶ in progress` · `✅ done (PR #N / commit)` · `⏸ blocked: <why>`
@@ -106,6 +106,83 @@ uvicorn + curl /health     {"status":"ok","db":"ok"}   HTTP 200
 
 Record any deviation from the plan files here (what changed, why), so later sessions
 don't re-litigate. Keep it to one line per decision.
+
+- 2026-08-06 (phase 06): **Google Maps billing is the reason v1's map is also dead, and it is a
+  phase-07 trap.** All three existing browser keys live in GCP project `mlops-491820`, which had
+  billing unlinked on 2026-08-05 after the phase-01 dump verified — and Maps JS refuses to load
+  without it. Relinking that project is NOT the fix: it would auto-resume the suspended Cloud SQL
+  instance `mlops--city-concierge` (`db-custom-2-8192`, Postgres 18) within ~15 minutes and start
+  metering it, which is the same auto-resume phase 01 recorded and is far more expensive than the
+  map. A new key was created instead on `poc-scraper-495806`, which already has billing enabled and
+  nothing suspended in it: `city-concierge-v2-browser`, uid
+  `32d2fedb-d696-48a9-91f8-5b73f5b05cc1`, referrer-locked to `http://localhost:5173/*` and scoped
+  to `maps-backend` + `directions-backend` only. **Phase 07 must add the deployed origin to that
+  key's allowed referrers**, or the map will silently fall back to the printed plate in production.
+  The server-side `GOOGLE_DIRECTIONS_API_KEY` is a different key and is still deliberately empty;
+  `retime` falls back to haversine, which is why local arrival times are estimates.
+
+- 2026-08-06 (phase 06): **Cross-AI review (codex, bugs-only, against the phase-06 diff): three
+  findings, ALL THREE real, all fixed, none rejected.** All three were reproduced before anything
+  was edited. (a) `sse.ts` normalised a trailing CR the instant it arrived, before the LF that
+  might pair with it — so a chunk boundary falling inside one CRLF turned a single terminator into
+  two, which reads as a blank line, which ends the frame. `event: phase\r` + `\ndata: {...}` lost
+  the phase entirely: the `event:` line went out with no data (dropped) and its payload arrived as
+  a separate anonymous event. **The existing CRLF test passed straight over it** by delivering the
+  whole frame in one chunk, which is the lesson worth keeping: a robustness test that does not vary
+  the axis it claims to cover proves nothing. Fixing it exposed a second gap — a CR held back from
+  the FINAL chunk terminated nothing — so EOF now flushes it. The new test sweeps every chunk size
+  from 1 byte upward. (b) `formatDay` appended `Z` to a naive timestamp and converted to Pacific,
+  walking an early-morning wall time back a day: the masthead printed "Tue Aug 11" above door times
+  reading Wednesday, and `formatArrival` (which reads naive strings correctly) disagreed with it a
+  few centimetres away. (c) `RouteInk` never detached the drawn route before requesting the next
+  one, so between a refinement's stops landing and its Directions round-trip returning the map
+  showed the NEW numbered stops joined by the OLD plan's line — and if that request never called
+  back, permanently. Six new tests drive a controllable fake Directions service, which is the only
+  way the in-flight gap is observable at all.
+
+- 2026-08-06 (phase 06): **Three defects found by RUNNING the frontend, none findable by its
+  tests.** (a) Every muted label was written in a token measuring about 2:1 against the ink ground:
+  the placeholder, the plate's coordinates and the "enter to send" hint were invisible on screen
+  and perfectly readable in the source. The token is now documented as structural-only and text
+  uses a lighter one tinted from the ground's own hue. (b) A live over-constrained turn returned
+  **nine** caveats and the small-print block grew until it covered the itinerary it qualifies —
+  stop 2 cut off mid-word, stop 3 gone. Shrinking the caveats was never an option, so the block is
+  capped, scrolls internally and prints its own count. (c) **A backend defect visible only in the
+  rendered caveat list:** `unenforceable_dietary` deduped on the raw string, so slots spelling one
+  requirement two ways ("gluten free", "gluten-free") produced two caveats making the identical
+  admission about the identical constraint. `relax._normalise` already solved exactly this and its
+  docstring names this exact pair, so it was promoted to `normalise_terms` and reused rather than
+  copied. **Nothing had ever tested `unenforceable_dietary`**, which is how it shipped; six tests
+  now do, one of them asserting it agrees with the normaliser `soften` protects dietary words with.
+
+- 2026-08-06 (phase 06): **`PlaceCard` gained a required `slot`** (user's call, put to them with
+  the evidence). `done.relaxations` keys on slot and `PlaceCard` was the only shape the client
+  receives, so phase 05's machine-readable honesty half — added specifically so nobody has to parse
+  English — could not be joined to the stop it describes. Position is not a substitute: the ladder
+  can drop a slot, after which index and slot diverge, which is exactly the case where knowing the
+  slot matters. **Rejected** the obvious shortcut (`stops[i].slot == i`) on that ground, recorded
+  here so it is not re-proposed. `tests/unit/test_main_sse.py` is new and pins the whole wire
+  contract — event names, their order, the candidates-before-delta guarantee, the tz-aware
+  `arrival_time` — because nothing tested it before, on the reasonable grounds that nothing
+  consumed it.
+
+- 2026-08-06 (phase 06): **Visual direction "THE BILL", chosen by the user from three options**;
+  contract in `App.tsx`'s header comment, system in `DESIGN.md`, product truth in `PRODUCT.md`.
+  San Francisco dance-hall poster grammar, on the argument that an evening out IS a bill of acts
+  and every load-bearing behaviour already has a name in that world: caveats are the small print,
+  `narrative_replaced` is a correction slip pasted over, a booking link is a ticket stub, and
+  magenta-vs-cyan carries committed-vs-still-being-considered as *meaning* rather than decoration.
+  Two rules outrank the world and are written into `DESIGN.md`: legibility wins every conflict, and
+  nothing may contradict the hot/cool commitment semantics. The frontend audience was confirmed as
+  a reviewer on a laptop rather than a phone user, so mobile is responsive-but-not-mobile-first.
+
+- 2026-08-06 (phase 06): **TypeScript is pinned to 5.9, not 7.** `typescript-eslint` 8.66 declares
+  `typescript >=4.8.4 <6.1.0`, so TS 7 would have meant dropping the lint gate. Decided on the
+  peer range rather than on preference. Vite 8, React 19, Tailwind v4 (CSS-first `@theme`, no
+  config file), vitest 4, eslint 10 are all current. eslint's react-hooks v7 rules rejected the
+  usual latest-value-ref pattern (`ref.current = value` during render) in `useChatTurn`; the refs
+  are synced in an effect instead, which is what concurrent rendering actually requires and is
+  worth knowing before phase 07 adds anything else stateful.
 
 - 2026-08-06 (phase 05): **Merged as PR #3 (`6e609f8`) by the agent at the user's explicit
   instruction**, which is a deliberate one-off deviation from this repo's "never auto-merge;

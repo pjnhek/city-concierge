@@ -37,8 +37,14 @@ Use Tailwind for v2 (utility CSS beats 15 inline-style objects for regenerated U
 - [x] **3.** Chat panel: streamed narrative rendering (append `delta` events), phase
   indicator ("finding spots…" per `phase` event) instead of a dead spinner. *(Plus
   per-slot candidate counts, and the `narrative_replaced` correction slip.)*
-- [ ] **4.** Map: pins from `candidates` events (dim), solidify to numbered stops on
+- [~] **4.** Map: pins from `candidates` events (dim), solidify to numbered stops on
   `itinerary`; route via Directions renderer. Keep-alive the v1 no-key fallback.
+  *Built and unit-tested (cyan candidate pins, numbered magenta stop plates,
+  `RouteInk` with a dashed straight-line fallback when Directions declines). The
+  no-key path is verified live and is what ran throughout this phase. **The Google
+  SDK path has not been seen in a browser**: no browser Maps key existed, and the
+  three that do exist sit in a GCP project with billing unlinked (see PROGRESS.md).
+  A new referrer-locked key was created; the live pass is outstanding.*
 - [x] **5.** Itinerary panel: stop cards (name, time, rationale, booking link), caveats
   from `done`. *(Caveats are a pinned small-print block with a count; relaxations are
   badged per stop by joining on `slot`, which required adding `slot` to `PlaceCard`.)*
