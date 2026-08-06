@@ -51,6 +51,13 @@ class PipelineResult:
     spec: PlanSpec
     caveats: list[str] = field(default_factory=list)
     violations: list[str] = field(default_factory=list)
+    # What the ladder gave up, structurally. `caveats` already says all of this
+    # in prose, but prose is not something a client can render as a badge or an
+    # eval can check without string-matching English. Carried here so the
+    # honesty story has a machine-readable half: phase 05's
+    # `relaxation_reported` compares this list against the caveats the user
+    # actually received, and phase 06 renders it.
+    relaxations: list[Relaxation] = field(default_factory=list)
     llm_calls: int = 0
     # True when text was streamed to the client that the final itinerary no
     # longer matches -- a retry won, or stops were dropped and the narrative
@@ -387,6 +394,7 @@ async def run_pipeline(
             itinerary=Itinerary(constraints=spec.constraints),
             spec=spec,
             caveats=caveats,
+            relaxations=list(retrieval.relaxations),
             llm_calls=llm_calls,
         )
 
@@ -517,6 +525,7 @@ async def run_pipeline(
         spec=spec,
         caveats=caveats,
         violations=[v.check for v in validation.violations],
+        relaxations=list(retrieval.relaxations),
         llm_calls=llm_calls,
         narrative_superseded=bool(streamed) and "".join(streamed) != itinerary.narrative,
     )

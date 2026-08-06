@@ -17,6 +17,7 @@ from app.pipeline.models import (
     Candidate,
     Itinerary,
     PlanSpec,
+    Relaxation,
     RetrievalResult,
     SlotSpec,
     Stop,
@@ -614,3 +615,59 @@ class TestASilentlyShortItineraryIsAccountedFor:
 
         assert result.itinerary.narrative == "An evening."
         assert result.caveats == []
+
+
+class TestRelaxationsAreCarriedStructurally:
+    """The machine-readable half of the honesty story.
+
+    `caveats` is prose, and prose is what a client renders, not what it can
+    branch on. Phase 05's `relaxation_reported` gate compares the two lists
+    against each other, so a run that reported a relaxation only in English
+    would look identical to one that reported nothing.
+    """
+
+    @pytest.fixture
+    def relaxed(self, stages, monkeypatch):
+        applied = [
+            Relaxation(slot=0, step="radius", detail="looked beyond the Mission"),
+            Relaxation(slot=0, step="price", detail="included places one level up"),
+        ]
+
+        async def retrieve(_spec):
+            return RetrievalResult(
+                candidates={0: [_candidate(PID_A), _candidate(PID_B)]},
+                relaxations=applied,
+            )
+
+        monkeypatch.setattr(run_module, "retrieve_candidates", retrieve)
+        return applied
+
+    async def test_every_applied_relaxation_reaches_the_result(self, relaxed):
+        result = await run_pipeline("drinks", None, NOW)
+
+        assert result.relaxations == relaxed
+
+    async def test_the_structured_list_and_the_prose_describe_the_same_things(
+        self, relaxed
+    ):
+        # The property the gate actually asserts: no relaxation is carried in
+        # one channel and dropped from the other.
+        result = await run_pipeline("drinks", None, NOW)
+
+        for relaxation in result.relaxations:
+            assert any(relaxation.detail in caveat for caveat in result.caveats)
+
+    async def test_they_survive_the_nothing_was_found_path(self, stages, monkeypatch):
+        # The early return for "no candidates anywhere" builds its own
+        # PipelineResult and originally skipped this field entirely, which is
+        # the one case where the user most needs to know how hard we looked.
+        dropped = Relaxation(slot=0, step="slot_dropped", detail="could not find anything")
+
+        async def retrieve(_spec):
+            return RetrievalResult(relaxations=[dropped], unfilled_slots=[0])
+
+        monkeypatch.setattr(run_module, "retrieve_candidates", retrieve)
+        result = await run_pipeline("drinks", None, NOW)
+
+        assert result.itinerary.stops == []
+        assert result.relaxations == [dropped]
