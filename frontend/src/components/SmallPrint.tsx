@@ -27,36 +27,53 @@ export function SmallPrint({ caveats, orphanedRelaxations }: SmallPrintProps) {
   if (caveats.length === 0 && orphanedRelaxations.length === 0) return null
 
   return (
-    <section aria-label="Small print" className="border-t-4 border-soot bg-warm px-4 py-4 sm:px-5">
-      <h2 className="font-ticket text-[0.72rem] font-bold uppercase tracking-[0.24em] text-soot">
-        Small print
-      </h2>
+    // Capped and internally scrollable. A live seven-caveat turn grew this
+    // block until it covered the itinerary it qualifies -- stop 2 cut off
+    // mid-word, stop 3 gone entirely. Shrinking the caveats was never an
+    // option, so the block scrolls and states its own count: someone who sees
+    // three of seven is told there are seven.
+    <section
+      aria-label="Small print"
+      className="flex shrink-0 flex-col border-t-4 border-soot bg-warm px-4 py-4 sm:px-5 lg:max-h-[45%]"
+    >
+      <div className="flex shrink-0 items-baseline justify-between gap-3">
+        <h2 className="font-ticket text-[0.72rem] font-bold uppercase tracking-[0.24em] text-soot">
+          Small print
+        </h2>
+        {caveats.length > 1 ? (
+          <p className="font-ticket text-[0.66rem] font-bold uppercase tracking-[0.14em] text-soot/70">
+            {caveats.length} notes
+          </p>
+        ) : null}
+      </div>
 
-      {orphanedRelaxations.length > 0 ? (
-        <ul className="mt-2.5 flex flex-wrap gap-1.5">
-          {orphanedRelaxations.map((relaxation) => (
-            <li key={`${relaxation.slot}-${relaxation.step}`}>
-              <span className="inline-block border-2 border-soot bg-stock px-1.5 py-0.5 font-ticket text-[0.62rem] font-bold uppercase tracking-[0.12em] text-soot">
-                Stop {relaxation.slot + 1} · {relaxationBadge(relaxation.step)}
+      <div className="lg:min-h-0 lg:overflow-y-auto">
+        {orphanedRelaxations.length > 0 ? (
+          <ul className="mt-2.5 flex flex-wrap gap-1.5">
+            {orphanedRelaxations.map((relaxation) => (
+              <li key={`${relaxation.slot}-${relaxation.step}`}>
+                <span className="inline-block border-2 border-soot bg-stock px-1.5 py-0.5 font-ticket text-[0.62rem] font-bold uppercase tracking-[0.12em] text-soot">
+                  Stop {relaxation.slot + 1} · {relaxationBadge(relaxation.step)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+
+        <ul className="mt-2.5 flex flex-col gap-2">
+          {caveats.map((caveat, index) => (
+            <li
+              key={`${index}-${caveat}`}
+              className="flex gap-2 text-[0.86rem] leading-snug text-soot"
+            >
+              <span aria-hidden="true" className="font-ticket font-bold">
+                ·
               </span>
+              <span className="max-w-[54ch]">{caveat}</span>
             </li>
           ))}
         </ul>
-      ) : null}
-
-      <ul className="mt-2.5 flex flex-col gap-2">
-        {caveats.map((caveat, index) => (
-          <li
-            key={`${index}-${caveat}`}
-            className="flex gap-2 text-[0.86rem] leading-snug text-soot"
-          >
-            <span aria-hidden="true" className="font-ticket font-bold">
-              ·
-            </span>
-            <span className="max-w-[54ch]">{caveat}</span>
-          </li>
-        ))}
-      </ul>
+      </div>
     </section>
   )
 }

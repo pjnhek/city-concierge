@@ -43,17 +43,17 @@ export function Bill({ state, activeId, onHover, onSelect }: BillProps) {
           Tonight&rsquo;s bill
         </h2>
         {superseded ? (
-          <p className="font-ticket text-[0.64rem] font-bold uppercase tracking-[0.14em] text-soot/55">
+          <p className="font-ticket text-[0.64rem] font-bold uppercase tracking-[0.14em] text-soot/70">
             Previous plan
           </p>
         ) : state.stops.length > 0 ? (
-          <p className="font-ticket text-[0.64rem] font-bold uppercase tracking-[0.14em] text-soot/55">
+          <p className="font-ticket text-[0.64rem] font-bold uppercase tracking-[0.14em] text-soot/70">
             {state.stops.length} {state.stops.length === 1 ? 'stop' : 'stops'}
           </p>
         ) : null}
       </header>
 
-      <div className={'min-h-0 flex-1 overflow-y-auto ' + (superseded ? 'opacity-55' : '')}>
+      <div className={'lg:min-h-0 lg:flex-1 lg:overflow-y-auto ' + (superseded ? 'opacity-55' : '')}>
         {state.stops.length > 0 ? (
           state.stops.map((stop, index) => (
             <StopEntry
@@ -118,7 +118,7 @@ function EmptyBill({ state }: { state: StreamState }) {
 function Placard({ heading, body }: { heading: string; body: string }) {
   return (
     <div className="px-4 py-6 sm:px-5">
-      <p className="font-ticket text-[0.68rem] font-bold uppercase tracking-[0.2em] text-soot/60">
+      <p className="font-ticket text-[0.68rem] font-bold uppercase tracking-[0.2em] text-soot/70">
         {heading}
       </p>
       <p className="mt-2 max-w-[46ch] text-[0.88rem] leading-relaxed text-soot/80">{body}</p>

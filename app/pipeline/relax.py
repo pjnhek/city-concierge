@@ -83,7 +83,7 @@ class Rung:
     relaxations: tuple[Relaxation, ...] = ()
 
 
-def _normalise(text: str) -> set[str]:
+def normalise_terms(text: str) -> set[str]:
     """Lowercase alphanumeric words, with punctuation as a separator.
 
     "gluten-free" and "gluten free" have to compare equal here. They do not if
@@ -107,7 +107,7 @@ def soften(query_text: str, dietary: list[str] | tuple[str, ...] = ()) -> list[s
     vague. This is the one place the ladder's never-relax rule needs enforcing
     in text rather than in structure, because query_text is free-form.
 
-    Both sides are normalised through `_normalise` rather than compared as
+    Both sides are normalised through `normalise_terms` rather than compared as
     whitespace tokens. The earlier version compared literals, so
     `dietary=["gluten-free"]` against `query_text="gluten free bakery"`
     protected neither word and softened to "bakery" -- silently relaxing the
@@ -117,13 +117,13 @@ def soften(query_text: str, dietary: list[str] | tuple[str, ...] = ()) -> list[s
     """
     protected: set[str] = set()
     for term in dietary:
-        protected |= _normalise(term)
+        protected |= normalise_terms(term)
 
     words = query_text.split()
     variants: list[str] = []
     while len(words) > 1 and len(variants) < MAX_SOFTENED_VARIANTS:
         droppable = next(
-            (i for i, word in enumerate(words) if not (_normalise(word) & protected)),
+            (i for i, word in enumerate(words) if not (normalise_terms(word) & protected)),
             None,
         )
         if droppable is None:

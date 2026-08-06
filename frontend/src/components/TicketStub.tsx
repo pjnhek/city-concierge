@@ -32,16 +32,20 @@ export function TicketStub({ url, provider, placeName }: TicketStubProps) {
       // list gets four stubs and no context.
       aria-label={`${label} for ${placeName}`}
     >
+      {/* Two fills, because these are two promises. A real reservation takes
+          the committed ink; a link that only helps you find the place takes
+          plain ink. The earlier pairing put a bookable stub on the notice
+          field, which is the colour the small print owns. */}
       <span
         className={
-          'stub-edge flex items-baseline gap-2 border-x-2 border-b-2 border-soot px-3 pb-1.5 pt-3 transition-transform duration-150 group-hover:-translate-y-px ' +
-          (reserves ? 'bg-warm' : 'bg-stock-shade')
+          'stub-edge flex items-baseline gap-2 px-3 pb-1.5 pt-3.5 transition-transform duration-150 group-hover:-translate-y-px ' +
+          (reserves ? 'bg-hot' : 'bg-soot')
         }
       >
-        <span className="font-ticket text-[0.7rem] font-bold uppercase tracking-[0.14em] text-soot">
+        <span className="font-ticket text-[0.7rem] font-bold uppercase tracking-[0.14em] text-stock">
           {label}
         </span>
-        <span aria-hidden="true" className="font-ticket text-[0.7rem] text-soot">
+        <span aria-hidden="true" className="font-ticket text-[0.7rem] text-stock">
           &rarr;
         </span>
       </span>

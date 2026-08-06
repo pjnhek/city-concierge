@@ -11,7 +11,13 @@
   --color-ink-900: #15101a;
   --color-ink-800: #201829;
   --color-ink-700: #2e2339;
+  /* Structural only: rules, hairlines, disabled borders. Never text -- it sits
+     at about 2:1 on the ink ground, and every muted label written in it during
+     the first build was unreadable. */
   --color-ink-600: #493a58;
+  /* Muted TEXT on ink. Tinted from the ground's own violet rather than grayed,
+     and light enough to clear 4.5:1 against --color-ink-900. */
+  --color-fade: #9c92a6;
 
   --color-stock: #f4ead5;
   --color-stock-shade: #e3d5b8;
@@ -69,8 +75,10 @@
      with a mask so the page ground shows through them instead of being faked
      with a matching-colour overlay. Applied to an inner element, never the
      focusable one -- a mask clips the focus outline with it. */
-  mask-image: radial-gradient(circle at 5px 0, transparent 0 5px, #000 5px);
-  mask-size: 10px 100%;
+  /* 7px pitch, not 10. At 10 the notches read as a heavy fringe along the top
+     of the stub rather than as a perforation. */
+  mask-image: radial-gradient(circle at 3.5px 0, transparent 0 3.5px, #000 3.5px);
+  mask-size: 7px 100%;
   mask-repeat: repeat-x;
   mask-position: top left;
 }

@@ -95,7 +95,7 @@ export function StopEntry({ stop, position, relaxations, onHover, onSelect, acti
       <p className="mt-2 max-w-[52ch] text-[0.88rem] leading-relaxed text-soot/85">{stop.rationale}</p>
 
       {stop.address ? (
-        <p className="mt-1 font-ticket text-[0.7rem] leading-snug text-soot/60">{stop.address}</p>
+        <p className="mt-1 font-ticket text-[0.7rem] leading-snug text-soot/70">{stop.address}</p>
       ) : null}
 
       {stop.booking_url ? (

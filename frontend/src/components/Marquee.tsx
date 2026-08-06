@@ -67,7 +67,7 @@ export function Marquee({ phase, candidates, streaming }: MarqueeProps) {
               key={slot.slot}
               className="font-ticket text-[0.68rem] uppercase tracking-[0.12em] text-stock-shade"
             >
-              <span className="text-ink-600">Stop {slot.slot + 1}</span>{' '}
+              <span className="text-fade">Stop {slot.slot + 1}</span>{' '}
               {slot.places.length > 0 ? (
                 <>
                   <span className="text-cool" aria-hidden="true">

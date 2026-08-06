@@ -69,7 +69,7 @@ export default function App() {
         >
           <Marquee phase={state.phase} candidates={state.candidates} streaming={streaming} />
 
-          <div ref={narrativeRef} className="min-h-0 flex-1 overflow-y-auto">
+          <div ref={narrativeRef} className="lg:min-h-0 lg:flex-1 lg:overflow-y-auto">
             {request ? (
               <Narrative
                 request={request}
@@ -132,7 +132,7 @@ function Opening() {
         will also tell you what it had to give up to get there — a search it widened, a
         budget it went over, a stop it could not fill.
       </p>
-      <p className="mt-3 max-w-[46ch] font-ticket text-[0.7rem] uppercase leading-relaxed tracking-[0.1em] text-ink-600">
+      <p className="mt-3 max-w-[46ch] font-ticket text-[0.7rem] uppercase leading-relaxed tracking-[0.1em] text-fade">
         Places land on the map before the write-up starts.
       </p>
     </div>

@@ -71,7 +71,7 @@ export function Narrative({ request, narrative, replaced, streaming, past }: Nar
 function RequestLine({ text }: { text: string }) {
   return (
     <p className="font-ticket text-[0.68rem] font-bold uppercase tracking-[0.18em] text-cool">
-      <span className="text-ink-600">Asked for </span>
+      <span className="text-fade">Asked for </span>
       {text}
     </p>
   )

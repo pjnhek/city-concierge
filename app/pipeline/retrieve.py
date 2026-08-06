@@ -34,7 +34,13 @@ from app.pipeline.models import (
     default_duration_for,
     price_level_to_rank,
 )
-from app.pipeline.relax import Rung, build_rungs, query_variants, slot_dropped
+from app.pipeline.relax import (
+    Rung,
+    build_rungs,
+    normalise_terms,
+    query_variants,
+    slot_dropped,
+)
 
 # `nearby` measures each candidate against the anchor row from its CTE. The
 # arithmetic is shared with `compile_filters`' radius clause so the two cannot
@@ -366,12 +372,33 @@ ENFORCEABLE_DIETARY: frozenset[str] = frozenset({"vegetarian"})
 
 
 def unenforceable_dietary(slots: list[SlotSpec]) -> list[str]:
-    """Dietary terms the schema cannot filter on. The caller must say so."""
+    """Dietary terms the schema cannot filter on. The caller must say so.
+
+    Deduped on the NORMALISED form, not the raw string. Each of these becomes
+    one caveat, and slots that spell the same requirement differently -- one
+    "gluten free", the next "gluten-free" -- produced two caveats making the
+    identical admission about the identical constraint. Found by reading a
+    live response in phase 06 with three dietary slots.
+
+    `relax.normalise_terms` is the same function `soften` uses to decide which words
+    a dietary requirement protects, and its docstring names this exact pair.
+    Reusing it rather than writing a second normaliser is the point: a caveat
+    that disagrees with the filter about what "gluten-free" means is how the
+    two quietly diverge.
+    """
     seen: list[str] = []
+    keys: set[frozenset[str]] = set()
     for slot in slots:
         for term in slot.dietary:
-            if term.lower() not in ENFORCEABLE_DIETARY and term not in seen:
-                seen.append(term)
+            if term.lower() in ENFORCEABLE_DIETARY:
+                continue
+            key = frozenset(normalise_terms(term))
+            if key in keys:
+                continue
+            keys.add(key)
+            # The first spelling wins for display: it is the one the user's own
+            # request most likely used.
+            seen.append(term)
     return seen
 
 

@@ -49,7 +49,7 @@ export function Composer({ onSend, streaming, showOpeners }: ComposerProps) {
     <div className="border-t-2 border-ink-700 bg-ink-800 px-5 py-4 sm:px-7">
       {showOpeners ? (
         <div className="mb-3">
-          <p className="font-ticket text-[0.66rem] font-bold uppercase tracking-[0.18em] text-ink-600">
+          <p className="font-ticket text-[0.66rem] font-bold uppercase tracking-[0.18em] text-fade">
             Try
           </p>
           <ul className="mt-1.5 flex flex-col gap-1.5">
@@ -79,16 +79,16 @@ export function Composer({ onSend, streaming, showOpeners }: ComposerProps) {
           onChange={(event) => setValue(event.target.value)}
           onKeyDown={handleKeyDown}
           placeholder="Dinner in the Mission, then a drink nearby…"
-          className="w-full resize-none border-2 border-ink-600 bg-ink-900 px-3 py-2 text-[0.92rem] leading-snug text-stock placeholder:text-ink-600 focus:border-cool focus:outline-none"
+          className="w-full resize-none border-2 border-ink-600 bg-ink-900 px-3 py-2 text-[0.92rem] leading-snug text-stock placeholder:text-fade focus:border-cool focus:outline-none"
         />
         <div className="mt-2 flex items-center justify-between gap-3">
-          <p className="font-ticket text-[0.64rem] uppercase tracking-[0.14em] text-ink-600">
+          <p className="font-ticket text-[0.64rem] uppercase tracking-[0.14em] text-fade">
             Enter to send
           </p>
           <button
             type="submit"
             disabled={!value.trim()}
-            className="split-fountain border-2 border-soot px-4 py-1.5 font-ticket text-[0.72rem] font-bold uppercase tracking-[0.16em] text-soot transition-transform duration-150 not-disabled:hover:-translate-y-px disabled:cursor-not-allowed disabled:border-ink-600 disabled:bg-none disabled:text-ink-600"
+            className="split-fountain border-2 border-soot px-4 py-1.5 font-ticket text-[0.72rem] font-bold uppercase tracking-[0.16em] text-soot transition-transform duration-150 not-disabled:hover:-translate-y-px disabled:cursor-not-allowed disabled:border-ink-700 disabled:bg-none disabled:text-fade"
           >
             {streaming ? 'Ask instead' : 'Make me a bill'}
           </button>

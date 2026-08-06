@@ -34,9 +34,12 @@ function straightLineMeters(a: PlaceCard, b: PlaceCard): number | null {
 
 export function MapPlate({ stops }: { stops: PlaceCard[] }) {
   return (
+    // Flows from the top rather than justifying to both ends: on a tall
+    // viewport `justify-between` stranded the notice at the ceiling and the
+    // stops at the floor with a screen of nothing between them.
     <section
       aria-label="Route"
-      className="flex min-h-[18rem] flex-col justify-between gap-6 bg-ink-800 px-5 py-6 sm:px-7"
+      className="flex min-h-[18rem] flex-col gap-6 bg-ink-800 px-5 py-6 sm:px-7 lg:overflow-y-auto"
     >
       <div>
         <h2 className="font-ticket text-[0.7rem] font-bold uppercase tracking-[0.22em] text-warm">
@@ -58,7 +61,7 @@ export function MapPlate({ stops }: { stops: PlaceCard[] }) {
             return (
               <li key={stop.place_id + stop.slot}>
                 {gap !== null ? (
-                  <p className="mb-2 ml-2.5 border-l-2 border-dashed border-ink-600 pb-1 pl-4 font-ticket text-[0.68rem] uppercase tracking-[0.1em] text-ink-600">
+                  <p className="mb-2 ml-2.5 border-l-2 border-dashed border-ink-600 pb-1 pl-4 font-ticket text-[0.68rem] uppercase tracking-[0.1em] text-fade">
                     {Math.round(gap)} m as the crow flies
                   </p>
                 ) : null}
@@ -76,7 +79,7 @@ export function MapPlate({ stops }: { stops: PlaceCard[] }) {
                   ) : null}
                 </div>
                 {typeof stop.latitude === 'number' && typeof stop.longitude === 'number' ? (
-                  <p className="ml-8 font-ticket text-[0.68rem] text-ink-600">
+                  <p className="ml-8 font-ticket text-[0.68rem] text-fade">
                     {stop.latitude.toFixed(5)}, {stop.longitude.toFixed(5)}
                   </p>
                 ) : null}
@@ -85,7 +88,7 @@ export function MapPlate({ stops }: { stops: PlaceCard[] }) {
           })}
         </ol>
       ) : (
-        <p className="font-ticket text-[0.72rem] uppercase tracking-[0.14em] text-ink-600">
+        <p className="font-ticket text-[0.72rem] uppercase tracking-[0.14em] text-fade">
           Nothing plotted yet
         </p>
       )}
