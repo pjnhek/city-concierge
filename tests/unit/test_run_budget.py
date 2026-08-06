@@ -434,3 +434,70 @@ class TestArrivalTimesAfterADrop:
         # would be visible to the user in prose as well as in the stop list.
         result = await self._drop(stages, monkeypatch, 1)
         assert f"{result.itinerary.stops[1].arrival_time:%H:%M}" in result.itinerary.narrative
+
+
+class TestSupersededNarrativeIsSignalled:
+    """A client cannot unsee prose it already rendered.
+
+    Only the FIRST composition streams. If a retry wins, or stops are dropped
+    and the narrative is rewritten, the text on screen describes an evening we
+    are no longer recommending. The client is told to replace it rather than
+    left to infer it from the itinerary event.
+    """
+
+    async def _streamed(self, result_emit):
+        sent: list[str] = []
+
+        async def emit(event, data):
+            if event == "delta":
+                sent.append(data["text"])
+
+        return sent, emit
+
+    async def test_a_winning_retry_marks_the_streamed_prose_superseded(
+        self, stages, monkeypatch
+    ):
+        first = Itinerary(stops=[_itinerary(PID_A).stops[0]], narrative="Start at Alpha.")
+        second = Itinerary(stops=[_itinerary(PID_B).stops[0]], narrative="Start at Bravo.")
+        stages["compositions"] = [first, second]
+        stages["validations"] = [
+            _retryable_violation(), _retryable_violation(), ValidationResult()
+        ]
+
+        async def compose(*_a, stream_cb=None, **_kw):
+            index = stages["compose_calls"]
+            stages["compose_calls"] += 1
+            chosen = [first, second][min(index, 1)]
+            if stream_cb is not None:
+                await stream_cb(chosen.narrative)
+            return chosen
+
+        monkeypatch.setattr(run_module, "compose_itinerary", compose)
+        result = await run_pipeline("x", None, NOW)
+
+        assert result.itinerary.narrative == "Start at Bravo."
+        assert result.narrative_superseded
+
+    async def test_an_unchanged_narrative_is_not_marked_superseded(
+        self, stages, monkeypatch
+    ):
+        # No false alarms: replacing identical text would make the client
+        # flicker for nothing.
+        only = _itinerary(PID_A)
+
+        async def compose(*_a, stream_cb=None, **_kw):
+            stages["compose_calls"] += 1
+            if stream_cb is not None:
+                await stream_cb(only.narrative)
+            return only
+
+        monkeypatch.setattr(run_module, "compose_itinerary", compose)
+        result = await run_pipeline("x", None, NOW)
+
+        assert not result.narrative_superseded
+
+    async def test_nothing_streamed_means_nothing_to_supersede(self, stages):
+        # /chat/sync never streams, so it must never ask a client to replace
+        # text it was never sent.
+        result = await run_pipeline("x", None, NOW)
+        assert not result.narrative_superseded

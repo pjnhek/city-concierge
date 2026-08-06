@@ -148,6 +148,15 @@ async def chat(request: ChatRequest) -> StreamingResponse:
                     datetime.now(timezone.utc),
                     emit,
                 )
+                if result.narrative_superseded:
+                    # The prose the client streamed and rendered is not the
+                    # prose that belongs to this itinerary. Telling it to
+                    # replace the text is the only honest option: leaving
+                    # both on screen describes an evening we are not
+                    # recommending.
+                    await queue.put(
+                        _sse("narrative_replaced", {"text": result.itinerary.narrative})
+                    )
                 await queue.put(_sse("itinerary", _itinerary_payload(result)))
                 await queue.put(_sse("done", _done_payload(result)))
                 await log_query(request.message, result)

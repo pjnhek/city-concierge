@@ -52,6 +52,12 @@ class PipelineResult:
     caveats: list[str] = field(default_factory=list)
     violations: list[str] = field(default_factory=list)
     llm_calls: int = 0
+    # True when text was streamed to the client that the final itinerary no
+    # longer matches -- a retry won, or stops were dropped and the narrative
+    # was rewritten. The client must replace what it rendered, so this is
+    # surfaced as its own SSE event rather than left as a convention nobody
+    # reads. Found by a cross-AI review.
+    narrative_superseded: bool = False
 
     @property
     def has_itinerary(self) -> bool:
@@ -349,7 +355,10 @@ async def run_pipeline(
 
     await emit("phase", {"phase": "composing"})
 
+    streamed: list[str] = []
+
     async def stream_cb(text: str) -> None:
+        streamed.append(text)
         await emit("delta", {"text": text})
 
     itinerary = Itinerary(constraints=spec.constraints)
@@ -453,4 +462,5 @@ async def run_pipeline(
         caveats=caveats,
         violations=[v.check for v in validation.violations],
         llm_calls=llm_calls,
+        narrative_superseded=bool(streamed) and "".join(streamed) != itinerary.narrative,
     )

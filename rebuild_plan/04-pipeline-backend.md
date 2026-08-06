@@ -158,6 +158,7 @@ Events, in order:
 event: phase      data: {"phase": "parsing" | "retrieving" | "composing" | "validating" | "routing"}
 event: candidates data: {"slot": 0, "places": [{place_id, name, lat, lng}, ...]}   # as each slot resolves; map can render immediately
 event: delta      data: {"text": "..."}                                            # composer narrative tokens
+event: narrative_replaced data: {"text": "..."}                          # the streamed prose is superseded; replace it
 event: itinerary  data: {Itinerary JSON + per-stop display fields + booking urls}
 event: done       data: {"conversation_state": "...", "caveats": [...]}
 event: error      data: {"detail": "..."}                                          # terminal
