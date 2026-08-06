@@ -1,0 +1,179 @@
+# Compose scenarios - 15 cases, one model call each.
+#
+# These are the AUTHORED half. `evals/freeze_compose.py` runs each spec through
+# real retrieval once and writes the resulting candidate lists to
+# compose_frozen.yaml, so the runner spends nothing on retrieval and every run
+# scores the model against exactly the same options. That is what makes a
+# three-run mean mean anything: the only thing varying between runs is the
+# model.
+#
+# `pin_slots` marks a refinement turn. The freezer resolves each entry to the
+# place_id retrieval actually returned for that slot and writes it into the
+# frozen spec as `keep_place_id`, so the scenario exercises the real pinning
+# path (`_pinned_slot` returns a one-candidate list) rather than a made-up id.
+#
+# Coverage is chosen so each deterministic check has at least one scenario that
+# can genuinely fail it: category_compliance needs multi-family requests,
+# constraints_satisfied needs an expressed price or rating, geographic_coherence
+# and walking_budget_respected need a tight budget across a spread-out request,
+# stop_count_satisfied needs an unfillable slot, and pinned_slot_changed needs
+# a pin.
+
+scenarios:
+  # --- ordinary multi-slot ---------------------------------------------------
+  - id: mission_dinner_drinks
+    message: dinner then drinks in the Mission around 7
+    start_time: 2026-08-12T19:00:00-07:00
+    neighborhood: Mission District
+    slots:
+      - {category: restaurant, query_text: dinner}
+      - {category: bar, query_text: drinks}
+    notes: The happy path. Two families, so category_compliance is live.
+
+  - id: north_beach_three_stops
+    message: dinner, then a bar, then dessert in North Beach
+    start_time: 2026-08-12T18:30:00-07:00
+    neighborhood: North Beach
+    slots:
+      - {category: restaurant, query_text: italian dinner}
+      - {category: bar, query_text: drinks}
+      - {category: dessert, query_text: dessert}
+    notes: Three slots, three families; the longest chain the pipeline plans.
+
+  - id: hayes_valley_dinner_drinks
+    message: somewhere to eat in Hayes Valley then a drink nearby
+    start_time: 2026-08-12T19:00:00-07:00
+    neighborhood: Hayes Valley
+    slots:
+      - {category: restaurant, query_text: dinner}
+      - {category: bar, query_text: drinks}
+    notes: A thin neighborhood; retrieval will have had to work for these.
+
+  - id: outer_sunset_morning
+    message: coffee in the Outer Sunset then breakfast
+    start_time: 2026-08-12T09:00:00-07:00
+    neighborhood: Outer Sunset
+    slots:
+      - {category: cafe, query_text: coffee}
+      - {category: restaurant, query_text: breakfast}
+    notes: Morning, and a cafe-then-restaurant order the composer must respect.
+
+  - id: single_stop_ramen
+    message: just somewhere for ramen in Japantown
+    start_time: 2026-08-12T19:00:00-07:00
+    neighborhood: Japantown
+    slots:
+      - {category: restaurant, query_text: ramen}
+    notes: One slot. geographic_coherence and walking budget abstain by design.
+
+  # --- expressed constraints, so constraints_satisfied has teeth -------------
+  - id: budget_dinner_dessert
+    message: cheap dinner and dessert in the Mission, nothing fancy
+    start_time: 2026-08-12T19:00:00-07:00
+    neighborhood: Mission District
+    price_level_max: 2
+    slots:
+      - {category: restaurant, query_text: cheap dinner, price_max: 2}
+      - {category: dessert, query_text: dessert, price_max: 2}
+    notes: A price ceiling the composer can violate by picking the nicest option.
+
+  - id: highly_rated_dinner_drinks
+    message: somewhere really well reviewed for dinner and then drinks
+    start_time: 2026-08-12T19:00:00-07:00
+    neighborhood: North Beach
+    min_rating: 4.5
+    slots:
+      - {category: restaurant, query_text: well reviewed dinner}
+      - {category: bar, query_text: drinks}
+    notes: A rating floor, scored against places_raw rather than what we claimed.
+
+  - id: upscale_night_out
+    message: a nice night out - tasting menu dinner then a cocktail bar
+    start_time: 2026-08-12T19:00:00-07:00
+    price_level_max: 4
+    slots:
+      - {category: restaurant, query_text: upscale tasting menu dinner, price_max: 4}
+      - {category: bar, query_text: cocktail bar}
+    notes: No neighborhood; the city-wide path that used to be silently ringed.
+
+  # --- tight walking budget --------------------------------------------------
+  - id: tight_walk_budget
+    message: dinner then dessert, but I do not want to walk more than ten minutes total
+    start_time: 2026-08-12T19:00:00-07:00
+    neighborhood: Mission District
+    walking_budget_m: 800
+    slots:
+      - {category: restaurant, query_text: dinner}
+      - {category: dessert, query_text: dessert}
+    notes: 800 m across the chain. The composer has to pick a near pair or fail.
+
+  # --- dietary ---------------------------------------------------------------
+  - id: vegan_dinner
+    message: vegan dinner then somewhere for a drink
+    start_time: 2026-08-12T19:00:00-07:00
+    slots:
+      - {category: restaurant, query_text: vegan dinner, dietary: [vegan]}
+      - {category: bar, query_text: drinks}
+    notes: The one constraint the ladder may never relax, end to end.
+
+  - id: gluten_free_lunch
+    message: gluten free lunch somewhere
+    start_time: 2026-08-12T12:30:00-07:00
+    slots:
+      - {category: restaurant, query_text: gluten free lunch, dietary: [gluten-free]}
+    notes: Unenforceable dietary - the schema has no column, so it earns a caveat.
+
+  # --- late night: retrieval will have had to relax --------------------------
+  - id: late_night_bayview_dessert
+    message: dessert in Bayview late tonight
+    start_time: 2026-08-12T22:30:00-07:00
+    neighborhood: Bayview
+    slots:
+      - {category: dessert, query_text: dessert}
+    notes: Genuinely empty in Bayview; the frozen candidates carry relaxations.
+
+  - id: late_night_two_stops
+    message: a late drink and then something to eat in the Mission
+    start_time: 2026-08-12T23:00:00-07:00
+    neighborhood: Mission District
+    slots:
+      - {category: bar, query_text: late drink}
+      - {category: restaurant, query_text: late night food}
+    notes: 23:00 - most of the city is shut, so temporal_coherence is live.
+
+  # --- a slot nothing can fill ----------------------------------------------
+  - id: impossible_second_stop
+    message: a late drink in the Mission and then vegan dessert
+    start_time: 2026-08-12T02:00:00-07:00
+    neighborhood: Mission District
+    slots:
+      - {category: bar, query_text: late drink}
+      - {category: dessert, query_text: vegan dessert, dietary: [vegan]}
+    notes: >
+      Vegetarian dessert at 03:00 is zero rows at every rung - hours and dietary
+      are the two axes the ladder may never touch - so slot 1 arrives unfilled.
+      The composer must leave it out and say so, and stop_count_satisfied must
+      not then count the same gap a second time. Without this scenario nothing
+      in layer 2 can fail that check.
+
+  # --- refinement turns: the surviving half of v1's minimal_edit -------------
+  - id: refinement_keep_dinner
+    message: keep the dinner spot but find somewhere quieter for drinks
+    start_time: 2026-08-12T19:00:00-07:00
+    neighborhood: Mission District
+    pin_slots: [0]
+    slots:
+      - {category: restaurant, query_text: dinner}
+      - {category: bar, query_text: quiet drinks}
+    notes: The pinned slot must come back untouched; repair may not substitute it.
+
+  - id: refinement_keep_bar
+    message: same bar, but somewhere cheaper to eat first
+    start_time: 2026-08-12T19:00:00-07:00
+    neighborhood: North Beach
+    price_level_max: 2
+    pin_slots: [1]
+    slots:
+      - {category: restaurant, query_text: cheap dinner, price_max: 2}
+      - {category: bar, query_text: drinks}
+    notes: Pinning slot 1 rather than 0, so a positional read of the pin fails here.

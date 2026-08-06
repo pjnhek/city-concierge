@@ -1,0 +1,126 @@
+# Thresholds. `evals/check_gates.py` reads the newest results file per layer.
+#
+# Two rules govern this file, both learned the hard way in phase 04:
+#
+#   1. A NUMBER IS NEVER LOWERED TO MAKE A CHECK PASS. If a gate is missed, it
+#      is missed, and the answer is a fix or a written-down reason with a
+#      follow-up -- see PROGRESS.md's decisions log. `enforced: false` exists
+#      for metrics this harness genuinely cannot influence, and every one of
+#      them carries a `reason`.
+#   2. A GATE OVER ZERO CASES IS NOT A PASS. `requires` names the count field
+#      that must be non-zero, so an empty split reads as a breach rather than
+#      as a flawless run.
+
+retrieval:
+  requires: cases
+  metrics:
+    hit_at_5:
+      min: 0.8
+      note: >
+        At least one acceptable place in the top 5, over the 32-case golden
+        set. The reference sets are derived by structured SQL, never by the
+        retriever, so this cannot pass by tautology.
+    relaxation_restraint:
+      min: 0.9
+      note: >
+        Fraction of ordinary golden queries the ladder left alone. If it fires
+        constantly, base retrieval is too narrow and the ladder is masking it
+        rather than rescuing it -- and the caveats would then blame the user's
+        request for our own recall problem.
+    golden_set_drift_cases:
+      max: 0
+      note: >
+        Frozen expected ids that no longer match what the corpus derives. Not a
+        quality signal: it means the fixture and the data disagree, and every
+        score above it is unreadable until that is resolved.
+
+compose:
+  requires: observations
+  metrics:
+    chose_only_provided_ids:
+      min: 1.0
+      note: >
+        The model named a place from some candidate list. Measured on
+        `propose_itinerary`'s raw output, because `hydrate` deletes an
+        unoffered pick before validation sees it -- scoring the hydrated
+        result would read 1.0 by construction.
+    chose_from_own_slot:
+      min: 1.0
+      note: "Stricter: the pick was offered for THAT slot."
+    answered:
+      min: 1.0
+      note: A refusal is a failed request, not a skipped case.
+  prefixes:
+    "check.":
+      min: 0.9
+      note: >
+        Mean pass rate per deterministic check over 3 runs x 16 scenarios.
+        A check no scenario can fail reports `n/a` and is not averaged in;
+        "nothing exercised this" is not the same claim as "this passed".
+
+e2e:
+  requires: requests
+  metrics:
+    committed_rate:
+      min: 1.0
+      requires: satisfiable_cases
+      note: >
+        The pipeline always returns an itinerary for a satisfiable request.
+        Decisiveness is structural in v2, not a model behaviour -- there is no
+        loop that can fail to commit. Requests at the edge of what the corpus
+        can answer are a separate split; averaging a correct refusal into this
+        would punish the one case where saying no is right.
+    near_impossible_labelled:
+      min: 1.0
+      requires: near_impossible_cases
+      note: >
+        For a request at the edge of what the corpus can answer: returned
+        nothing and said why, OR returned a fallback and labelled it as one.
+        Not gated on returning nothing, because that is not a property natural
+        language reaches reliably -- the ladder may widen the neighborhood, so
+        only the never-relaxed axes can make a request truly empty, and the
+        deterministic version of that gate lives in
+        tests/e2e/test_retrieval_corpus.py. What is gated is the property that
+        survives either outcome: never answer silently. (Product call
+        2026-08-06; see PROGRESS.md.)
+    relaxation_reported:
+      min: 1.0
+      requires: overconstrained_cases
+      note: >
+        THE HEADLINE GATE. Two halves, both counted: every relaxation the
+        pipeline applied has a caveat that tells the user, AND every stop that
+        breaks a stated constraint has a relaxation of the right kind for its
+        slot -- the second checked against places_raw rather than against
+        anything the pipeline reported. A silent relaxation is the system lying
+        about what it searched.
+    overconstrained_answered:
+      min: 1.0
+      requires: overconstrained_cases
+      note: The ladder's whole purpose is a usable answer to a hard request.
+    refinement_kept_the_pinned_slot:
+      min: 1.0
+      note: The surviving half of v1's refinement_minimal_edit.
+    refinement_changed_something:
+      min: 1.0
+      note: A refinement that changes nothing has not refined anything.
+    max_llm_calls:
+      max: 3
+      note: >
+        Architectural, not a tuning knob: parse + compose + at most one bounded
+        retry. There is no code path to a fourth.
+    p50_latency_s:
+      max: 6.0
+      enforced: false
+      reason: >
+        MEASURED, NOT GATED. The 6 s target is currently missed and is being
+        shipped that way, honestly labelled (PROGRESS.md, 2026-08-06): ~93% of
+        a request is provider latency on two calls that cannot be
+        parallelised, and re-running the identical pre-fix commit gave
+        4.05-4.99 s one day and 5.60-8.45 s the next. Gating an eval on a
+        number this harness cannot influence has exactly one likely outcome,
+        which is that someone moves the target. `scripts/smoke_chat.py` still
+        exits 1 on it, which is where that failure belongs.
+  prefixes:
+    "check.":
+      min: 0.9
+      note: The nine offline scorers, over every request that returned stops.

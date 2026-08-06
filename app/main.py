@@ -121,6 +121,12 @@ def _done_payload(result: PipelineResult) -> dict:
         "conversation_state": result.itinerary.model_dump(mode="json"),
         "caveats": result.caveats,
         "unresolved_checks": result.violations,
+        # The same information as the relaxation caveats above, in a shape a
+        # client can act on. `caveats` stays the user-facing text; this is the
+        # structured half, so the frontend does not have to parse English to
+        # know which stop was widened and the eval harness can check that the
+        # two agree.
+        "relaxations": [r.model_dump(mode="json") for r in result.relaxations],
     }
 
 

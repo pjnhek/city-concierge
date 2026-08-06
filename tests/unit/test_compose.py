@@ -15,7 +15,13 @@ from typing import Any
 import pytest
 
 from app.pipeline import compose as compose_module
-from app.pipeline.compose import _partial_narrative, compose_itinerary, hydrate
+from app.pipeline.compose import (
+    _partial_narrative,
+    compose_itinerary,
+    hydrate,
+    offered_candidate,
+    propose_itinerary,
+)
 from app.pipeline.models import (
     Candidate,
     ComposedItinerary,
@@ -265,6 +271,75 @@ class TestComposeItinerary:
         fake_llm(None)
         with pytest.raises(ValueError, match="no itinerary"):
             await compose_itinerary("drinks", _spec(1), {0: [_candidate(PID_A)]})
+
+
+# --- the proposal seam --------------------------------------------------------
+
+
+class TestProposeItinerary:
+    """The seam that exists so the MODEL can be scored, not just the result.
+
+    `hydrate` removes an unoffered place_id before anything downstream sees it,
+    which is right for the request path and useless for measurement: an eval
+    that reads the hydrated itinerary can only ever report "no hallucinations",
+    because the evidence was deleted on the way out. These tests pin the
+    difference, since that difference is the entire reason the function exists.
+    """
+
+    async def test_an_unoffered_pick_survives_here_and_is_gone_after_hydration(
+        self, fake_llm
+    ):
+        composed_by_model = ComposedItinerary(
+            stops=[
+                ComposedStop(slot=0, place_id=PID_A, rationale="ok"),
+                ComposedStop(slot=1, place_id=GHOST, rationale="a bar I remember"),
+            ],
+            narrative="...",
+        )
+        fake_llm(composed_by_model)
+        candidates = {0: [_candidate(PID_A)], 1: [_candidate(PID_B)]}
+
+        proposal = await propose_itinerary("drinks", _spec(), candidates)
+        assert proposal is not None
+        # The evidence the eval needs: the model really did name a place it was
+        # never given.
+        assert [s.place_id for s in proposal.stops] == [PID_A, GHOST]
+
+        fake_llm(composed_by_model)
+        itinerary = await compose_itinerary("drinks", _spec(), candidates)
+        assert [s.place_id for s in itinerary.stops] == [PID_A]
+
+    async def test_a_refusal_comes_back_as_none_rather_than_raising(self, fake_llm):
+        # The raise belongs to `compose_itinerary`, which owes its caller an
+        # itinerary. This one owes its caller the model's answer, and "the
+        # model refused" is an answer an eval has to be able to record.
+        fake_llm(None)
+        assert await propose_itinerary("drinks", _spec(1), {0: [_candidate(PID_A)]}) is None
+
+    async def test_it_makes_exactly_one_model_call(self, fake_llm):
+        llm = fake_llm(ComposedItinerary(stops=[], narrative="x"))
+        await propose_itinerary("drinks", _spec(1), {0: [_candidate(PID_A)]})
+        assert len(llm.calls) == 1
+
+
+class TestOfferedCandidate:
+    """One rule for 'was this pick on the menu', shared by hydration and evals."""
+
+    def test_a_pick_from_this_slots_list_resolves_to_its_candidate(self):
+        choice = ComposedStop(slot=0, place_id=PID_A, rationale="ok")
+        found = offered_candidate(choice, {0: [_candidate(PID_A, "Trick Dog")]})
+        assert found is not None and found.name == "Trick Dog"
+
+    def test_a_pick_offered_only_for_another_slot_is_not_offered_here(self):
+        # The per-slot rule, stated directly rather than inferred from what
+        # hydrate happened to drop.
+        choice = ComposedStop(slot=1, place_id=PID_A, rationale="ok")
+        candidates = {0: [_candidate(PID_A)], 1: [_candidate(PID_B)]}
+        assert offered_candidate(choice, candidates) is None
+
+    def test_a_slot_with_no_candidate_list_offers_nothing(self):
+        choice = ComposedStop(slot=3, place_id=PID_A, rationale="ok")
+        assert offered_candidate(choice, {0: [_candidate(PID_A)]}) is None
 
 
 # --- narrative streaming ------------------------------------------------------

@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from app.geo import seed_arrival_times
+from app.geo import haversine_m, seed_arrival_times
 from app.pipeline.compose import compose_itinerary
 from app.pipeline.models import Itinerary, PlanSpec, Relaxation, Stop
 from app.pipeline.parse import parse_request
@@ -32,7 +32,13 @@ from app.pipeline.retrieve import (
     retrieve_candidates,
     unenforceable_dietary,
 )
-from app.pipeline.validate import ValidationResult, closed_at_arrival, validate
+from app.pipeline.validate import (
+    ValidationResult,
+    closed_at_arrival,
+    geographic_coherence,
+    validate,
+    walking_budget_respected,
+)
 from app.services.booking import propose_booking_from_details
 
 _log = logging.getLogger(__name__)
@@ -51,6 +57,13 @@ class PipelineResult:
     spec: PlanSpec
     caveats: list[str] = field(default_factory=list)
     violations: list[str] = field(default_factory=list)
+    # What the ladder gave up, structurally. `caveats` already says all of this
+    # in prose, but prose is not something a client can render as a badge or an
+    # eval can check without string-matching English. Carried here so the
+    # honesty story has a machine-readable half: phase 05's
+    # `relaxation_reported` compares this list against the caveats the user
+    # actually received, and phase 06 renders it.
+    relaxations: list[Relaxation] = field(default_factory=list)
     llm_calls: int = 0
     # True when text was streamed to the client that the final itinerary no
     # longer matches -- a retry won, or stops were dropped and the narrative
@@ -158,6 +171,66 @@ async def _hours_after_retiming(
         f"{stop.name} may already be closed by the time you arrive "
         f"({stop.arrival_time:%H:%M}) once real walking times are counted."
         for stop in closed
+    ]
+
+
+def _distance(metres: float) -> str:
+    """Walking distances the way a person says them."""
+    if metres < 1000:
+        return f"{round(metres / 50) * 50:.0f} m"
+    return f"{metres / 1000:.1f} km"
+
+
+def _walking_caveats(itinerary: Itinerary) -> list[str]:
+    """Say so when the route is a longer walk than the user allowed for.
+
+    `walking_budget_respected` and `geographic_coherence` both fire on this,
+    and both were completely silent: they carry `slot=None`, so `repair` and
+    the drop rule skip them, and neither is in `RETRY_WORTH_IT`, so nothing
+    downstream acted on them either. The violation names reached `/chat/sync`
+    as `unresolved_checks` and no rendered surface read them. Live, "dinner
+    then dessert, I do not want to walk more than ten minutes total" produced
+    a 1.2 km route against an 800 m budget, zero caveats, and a narrative that
+    said "that keeps the night within your walking limit".
+
+    Scored on the FINAL itinerary rather than on the earlier `ValidationResult`
+    because dropping a stop changes the walk: a route that was over budget with
+    three stops may be within it with two, and the caveat has to describe what
+    actually shipped. Uses the same two scorers so there is one definition of
+    "over budget".
+
+    A caveat rather than a repair: fixing it means choosing different places,
+    which is retrieval's decision and a whole round trip too late by here.
+    """
+    stops = itinerary.stops
+    if len(stops) < 2:
+        return []
+    over_total = walking_budget_respected(itinerary) < 1.0
+    over_leg = geographic_coherence(itinerary) < 1.0
+    if not (over_total or over_leg):
+        return []
+
+    # Same rule the two scorers use: a leg with a missing coordinate is not
+    # measurable, so it is left out rather than guessed at.
+    legs: list[float] = []
+    for a, b in zip(stops, stops[1:], strict=False):
+        if a.latitude is None or a.longitude is None:
+            continue
+        if b.latitude is None or b.longitude is None:
+            continue
+        legs.append(haversine_m((a.latitude, a.longitude), (b.latitude, b.longitude)))
+    if not legs:
+        return []
+
+    budget = itinerary.constraints.walking_budget_m
+    if over_total:
+        return [
+            f"The walking between your stops comes to about {_distance(sum(legs))}, "
+            f"which is further than the {_distance(budget)} you asked for."
+        ]
+    return [
+        f"One leg of this route is about {_distance(max(legs))} on foot, which is a "
+        f"longer walk than the others."
     ]
 
 
@@ -387,6 +460,7 @@ async def run_pipeline(
             itinerary=Itinerary(constraints=spec.constraints),
             spec=spec,
             caveats=caveats,
+            relaxations=list(retrieval.relaxations),
             llm_calls=llm_calls,
         )
 
@@ -449,7 +523,13 @@ async def run_pipeline(
         )
 
         await emit("phase", {"phase": "validating"})
-        validation = validate(itinerary, spec, retrieval.candidates, retrieval.unfilled_slots)
+        validation = validate(
+            itinerary,
+            spec,
+            retrieval.candidates,
+            retrieval.unfilled_slots,
+            retrieval.relaxations,
+        )
         remember(itinerary, validation)
         if not validation.violations:
             break
@@ -471,7 +551,13 @@ async def run_pipeline(
         )
         # Re-validate rather than trusting the repair: swapping a stop can fix
         # the violation it targeted and break a neighbouring leg's walk.
-        validation = validate(itinerary, spec, retrieval.candidates, retrieval.unfilled_slots)
+        validation = validate(
+            itinerary,
+            spec,
+            retrieval.candidates,
+            retrieval.unfilled_slots,
+            retrieval.relaxations,
+        )
         remember(itinerary, validation)
         if not validation.violations:
             break
@@ -497,6 +583,7 @@ async def run_pipeline(
     caveats += short_caveats
     itinerary, dropped_caveats = _drop_unfixable_stops(itinerary, spec, validation)
     caveats += dropped_caveats
+    caveats += _walking_caveats(itinerary)
 
     await emit("phase", {"phase": "routing"})
     seeded_arrivals = {s.slot: s.arrival_time for s in itinerary.stops}
@@ -517,6 +604,7 @@ async def run_pipeline(
         spec=spec,
         caveats=caveats,
         violations=[v.check for v in validation.violations],
+        relaxations=list(retrieval.relaxations),
         llm_calls=llm_calls,
         narrative_superseded=bool(streamed) and "".join(streamed) != itinerary.narrative,
     )

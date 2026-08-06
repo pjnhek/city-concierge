@@ -34,7 +34,14 @@ from pydantic import BaseModel, Field
 from app.db import get_conn
 from app.geo import haversine_m
 from app.pipeline.filters import _PRIMARY_TYPE_FAMILIES, family_for_request, family_of
-from app.pipeline.models import Candidate, Itinerary, PlanSpec, Stop, Violation
+from app.pipeline.models import (
+    Candidate,
+    Itinerary,
+    PlanSpec,
+    Relaxation,
+    Stop,
+    Violation,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -73,35 +80,70 @@ def _build_family_keywords() -> dict[str, frozenset[str]]:
 
 _FAMILY_KEYWORDS: dict[str, frozenset[str]] = _build_family_keywords()
 
+# CUISINE words only. Every key here names something the family table cannot
+# express -- "omakase" and "ramen" are not families, they are dishes -- which
+# is the whole reason the strict check exists.
+#
+# "dessert" used to be a key, and it is the one word in this table that is ALSO
+# a family name. That duplication was the same defect as `category_matches`'s,
+# through a narrower door: `_PRIMARY_TYPE_FAMILIES["dessert"]` has ten
+# primary_types and retrieval offers all of them, while the entry here listed
+# three -- so a dessert slot filled with a Donut Shop, Tea House, Chocolate
+# Shop or Cafe failed strictly, and `category_compliance_strict` is in
+# DROP_ON_VIOLATION, so the stop was deleted. It is also the only key in this
+# table `parse` can ever produce: `SlotCategory` is
+# restaurant|bar|cafe|dessert|attraction|other, and none of the cuisine words
+# below appear in it. So in production this table's entire effect WAS that
+# defect. Removed; "dessert" now falls through to the family rule, which is
+# what the other three families already do.
 _STRICT_TYPE_KEYWORDS: dict[str, frozenset[str]] = {
     "omakase": frozenset({"Sushi Restaurant", "Japanese Restaurant", "Fine Dining Restaurant"}),
     "sushi": frozenset({"Sushi Restaurant", "Japanese Restaurant"}),
     "ramen": frozenset({"Ramen Restaurant", "Japanese Restaurant"}),
     "tacos": frozenset({"Mexican Restaurant", "Restaurant"}),
     "cocktails": frozenset({"Cocktail Bar", "Bar"}),
-    "dessert": frozenset({"Dessert Shop", "Bakery", "Ice Cream Shop"}),
 }
 
 
-def category_matches(requested_type: str, stop_primary_type: str | None) -> bool:
-    """Family-level per-slot category rule.
+def category_matches(requested_type: str, place: Candidate | Stop) -> bool:
+    """Family-level per-slot category rule: is this place in the family asked for?
 
-    Extracted so `category_compliance` (the eval scorer) and
-    `category_mismatched_slots` (the runtime guard's slot attribution) apply
-    one rule rather than two copies of it. `primary_type=None` on a stop is a
-    strict mismatch: we cannot measure it, but we also cannot pass it.
+    Deliberately the SAME predicate `compile_filters` compiles to SQL for
+    `primary_type_family` -- membership in the family's `types[]` list OR in
+    its `primary_type` list -- evaluated over the same two columns. That
+    equivalence is the point. This used to compare canonical families computed
+    from `primary_type` alone, while retrieval filtered on both columns, so
+    retrieval offered rows validation was guaranteed to reject: 801 of the
+    corpus's rows across 121 primary types, 13.7% of it. Because
+    `category_compliance` is in `DROP_ON_VIOLATION`, those stops were not
+    merely flagged, they were DELETED -- "vegan dinner then a drink" spent the
+    bounded retry and then dropped the dinner, with a Vegan Restaurant sitting
+    in the candidate list. Found by the phase-05 compose evals.
 
-    The two sides resolve differently on purpose. The stop's `primary_type`
-    came out of the database column, so `family_of` is right for it. The
-    requested type came from the parser, which may spell it "Cocktail Bar",
-    "bar" or "wine_bar", so it goes through `family_for_request`.
+    The requested side still goes through `family_for_request`, because it
+    comes from the parser and may arrive as "Cocktail Bar", "bar" or
+    "wine_bar". An uninterpretable request returns False here and is filtered
+    out upstream by `_is_interpretable`, which abstains rather than blaming
+    the stop.
+
+    A place with no `primary_type` and no `types` is a mismatch: we cannot
+    measure it, and we also cannot pass it.
+
+    The consequence, stated rather than hidden: this check is now exactly as
+    permissive as retrieval, so a bar whose `types[]` include "restaurant"
+    satisfies a dinner slot. That is what no-false-violations means here.
+    `category_compliance_strict` still holds the cuisine-level line.
     """
-    want = family_for_request(requested_type)
-    got = family_of(stop_primary_type)
-    return want is not None and got is not None and want == got
+    family = family_for_request(requested_type)
+    if family is None:
+        return False
+    columns = _PRIMARY_TYPE_FAMILIES[family]
+    if set(place.types) & set(columns["types"]):
+        return True
+    return place.primary_type in columns["primary_types"]
 
 
-def category_matches_strict(requested_type: str, stop_primary_type: str | None) -> bool:
+def category_matches_strict(requested_type: str, place: Candidate | Stop) -> bool:
     """Strict per-slot category rule: exact primary_type for mapped keywords.
 
     Unmapped keywords fall back to `category_matches`, so strict scoring is
@@ -109,8 +151,8 @@ def category_matches_strict(requested_type: str, stop_primary_type: str | None) 
     """
     expected = _STRICT_TYPE_KEYWORDS.get(requested_type.lower())
     if expected is not None:
-        return stop_primary_type in expected
-    return category_matches(requested_type, stop_primary_type)
+        return place.primary_type in expected
+    return category_matches(requested_type, place)
 
 
 def no_hallucinated_place_ids(itinerary: Itinerary) -> float:
@@ -233,13 +275,50 @@ def walking_budget_respected(itinerary: Itinerary) -> float:
     return 1.0 if total <= itinerary.constraints.walking_budget_m else 0.0
 
 
-def constraints_satisfied(itinerary: Itinerary) -> float:
+# Which expressed constraint each ladder rung gives up on. `specificity`
+# rewrites the query text and `slot_dropped` removes the stop entirely;
+# neither loosens anything `constraints_satisfied` scores.
+_RELAXED_CONSTRAINT: dict[str, str] = {
+    "radius": "neighborhood",
+    "price": "price_level_max",
+}
+
+
+def relaxed_constraints_by_slot(
+    relaxations: list[Relaxation] | None,
+) -> dict[int, set[str]]:
+    """Which constraint each slot's relaxations already accounted for.
+
+    Same principle as `validate`'s `unfilled_slots` argument: a compromise the
+    user has been told about in a caveat must not be counted a second time as
+    a violation. Without this, "dessert in Bayview" -- where the ladder
+    widened past Bayview and said so -- came back with a
+    `constraints_satisfied` score of 0.00 for the neighborhood it had openly
+    announced it was leaving.
+    """
+    out: dict[int, set[str]] = {}
+    for relaxation in relaxations or ():
+        name = _RELAXED_CONSTRAINT.get(relaxation.step)
+        if name is not None:
+            out.setdefault(relaxation.slot, set()).add(name)
+    return out
+
+
+def constraints_satisfied(
+    itinerary: Itinerary, relaxed_by_slot: Mapping[int, set[str]] | None = None
+) -> float:
     """Fraction of expressed constraints that the produced stops actually
     satisfy. Looked up via places_raw so we use authoritative DB values, not
     what the pipeline claimed.
 
     Only constraints the user actually expressed are scored; unset ones are
-    not penalized. Returns 1.0 if no constraints were expressed."""
+    not penalized. Returns 1.0 if no constraints were expressed.
+
+    `relaxed_by_slot` names, per slot, the constraints the relaxation ladder
+    already reported giving up on. Those are skipped rather than scored as
+    zero -- see `relaxed_constraints_by_slot`. The default of None keeps the
+    offline scorer (`itinerary_violations`) behaving exactly as before, since
+    it has no retrieval result to hand in."""
     if not itinerary.stops:
         return 1.0
     c = itinerary.constraints
@@ -280,7 +359,13 @@ def constraints_satisfied(itinerary: Itinerary) -> float:
         if row is None:
             # Hallucinated place_ids are scored separately; here we just skip.
             continue
+        already_reported = (relaxed_by_slot or {}).get(stop.slot, set())
         for con in expressed:
+            if con in already_reported:
+                # Neither satisfied nor total: the ladder told the user it
+                # loosened this one, so it is out of scope for this score
+                # rather than a failure of it.
+                continue
             total += 1
             if con == "price_level_max":
                 pr = row["price_rank"]
@@ -303,6 +388,51 @@ def constraints_satisfied(itinerary: Itinerary) -> float:
     if total == 0:
         return 1.0
     return satisfied / total
+
+
+def _category_score(itinerary: Itinerary, *, strict: bool) -> float | None:
+    """Per-slot category score, shared by both offline scorers.
+
+    Indexed by `stop.slot`, NOT by position. They are the same thing until the
+    relaxation ladder drops a slot, after which a positional read compares a
+    surviving stop against the DROPPED slot's request: a two-slot request whose
+    slot 0 was dropped scored 0.0 -- a total category failure -- for an
+    itinerary whose one bar sits correctly in slot 1, and which
+    `category_mismatched_slots` passes cleanly. That is the same defect the
+    runtime guard was fixed for in phase 04; these two kept the old reading,
+    and phase 05 made them load-bearing by gating the e2e layer on them.
+
+    A slot whose requested category cannot be interpreted is SKIPPED, again as
+    the guard skips it. `attraction` and `other` name no family and are two of
+    the six categories `parse` can emit, so without this "an art museum
+    tomorrow afternoon, then get coffee" -- the Asian Art Museum followed by a
+    coffee shop -- scored 0.5 on both scorers.
+
+    Length mismatches still dilute: the denominator counts every requested slot
+    AND every committed stop, so the pipeline cannot game the score by over- or
+    under-committing. Abstains only when NOTHING was measurable, because a
+    score computed over no evidence is not a clean sheet.
+    """
+    requested = itinerary.constraints.requested_primary_types
+    if not requested:
+        return 1.0
+    rule = category_matches_strict if strict else category_matches
+    measured = 0
+    matches = 0
+    unreadable = 0
+    for stop in itinerary.stops:
+        if not 0 <= stop.slot < len(requested):
+            continue  # `slot_in_spec` reports this; do not blame it twice
+        want = requested[stop.slot]
+        if not _is_interpretable(want, strict=strict):
+            unreadable += 1
+            continue
+        measured += 1
+        if rule(want, stop):
+            matches += 1
+    if measured == 0:
+        return None
+    return (matches + unreadable) / max(len(requested), len(itinerary.stops))
 
 
 def category_compliance(itinerary: Itinerary) -> float | None:
@@ -338,42 +468,30 @@ def category_compliance(itinerary: Itinerary) -> float | None:
     """
     if not itinerary.stops:
         return None  # abstain — zero-stop runs carry no category signal; excluded from aggregation
-    requested = itinerary.constraints.requested_primary_types
-    if not requested:
-        return 1.0
-    overlap = min(len(requested), len(itinerary.stops))
-    denom = max(len(requested), len(itinerary.stops))
-    matches = sum(
-        1
-        for i in range(overlap)
-        if category_matches(requested[i], itinerary.stops[i].primary_type)
-    )
-    return matches / denom
+    return _category_score(itinerary, strict=False)
 
 
-def category_compliance_strict(itinerary: Itinerary) -> float:
+def category_compliance_strict(itinerary: Itinerary) -> float | None:
     """Strict per-slot category match between requested keywords and stops.
 
-    Pure function of itinerary: no DB access. Abstains with 1.0 when the user
-    did not name category slots and fail-opens with 1.0 when no stops were
-    committed. Mapped keywords use exact Title Case primary_type membership;
-    unmapped keywords fall back to the same family-level comparison used by
-    category_compliance so strict scoring is never worse than family scoring
-    for requests outside the lookup table.
+    Pure function of itinerary: no DB access. Returns 1.0 when the user named
+    no category slots and fail-opens with 1.0 when no stops were committed.
+    Mapped cuisine keywords use exact Title Case primary_type membership;
+    everything else falls back to the same family comparison
+    `category_compliance` uses, so strict scoring is never *worse* than family
+    scoring for requests outside the lookup table.
+
+    Abstains (None) when no slot's category can be interpreted at all, for the
+    same reason `category_compliance` does. The return type widened from
+    `float` to `float | None` to say so; `itinerary_violations` and
+    `_scalar` both already treat None as "abstained, not a violation".
     """
     requested = itinerary.constraints.requested_primary_types
     if not requested:
         return 1.0
     if not itinerary.stops:
         return 1.0
-    overlap = min(len(requested), len(itinerary.stops))
-    denom = max(len(requested), len(itinerary.stops))
-    matches = sum(
-        1
-        for i in range(overlap)
-        if category_matches_strict(requested[i], itinerary.stops[i].primary_type)
-    )
-    return matches / denom
+    return _category_score(itinerary, strict=True)
 
 
 def is_rationale_aligned(stop: Stop) -> bool:
@@ -433,8 +551,16 @@ def rationale_stop_alignment(itinerary: Itinerary) -> float:
     return matches / len(itinerary.stops)
 
 
-def itinerary_violations(itinerary: Itinerary) -> list[str]:
+def itinerary_violations(
+    itinerary: Itinerary, relaxations: list[Relaxation] | None = None
+) -> list[str]:
     """Return the list of check names that fell below their threshold.
+
+    `relaxations` is optional and does the same job it does in `validate`: a
+    compromise the ladder reported to the user is out of scope for
+    `constraints_satisfied` rather than a failure of it. Offline callers that
+    have the retrieval result should pass it; the default keeps the original
+    signature working.
 
     Fails open on DB errors: if a check that needs DB access can't reach the
     database, it is skipped rather than treated as a violation. In v1 this ran
@@ -474,7 +600,8 @@ def itinerary_violations(itinerary: Itinerary) -> list[str]:
     _try("temporal_coherence", temporal_coherence)
     _try("geographic_coherence", geographic_coherence)
     _try("walking_budget_respected", walking_budget_respected)
-    _try("constraints_satisfied", constraints_satisfied)
+    relaxed_by_slot = relaxed_constraints_by_slot(relaxations)
+    _try("constraints_satisfied", lambda it: constraints_satisfied(it, relaxed_by_slot))
     _try("rationale_stop_alignment", rationale_stop_alignment)
     return failed
 
@@ -586,7 +713,7 @@ def category_mismatched_slots(itinerary: Itinerary, *, strict: bool = False) -> 
             # make every unrecognised category a permanent false violation
             # that `repair` can never clear.
             continue
-        if not rule(want, stop.primary_type):
+        if not rule(want, stop):
             mismatched.append(stop.slot)
     return mismatched
 
@@ -614,6 +741,7 @@ def validate(
     spec: PlanSpec,
     candidates: Mapping[int, list[Candidate]],
     unfilled_slots: list[int] | None = None,
+    relaxations: list[Relaxation] | None = None,
 ) -> ValidationResult:
     """The runtime guard, run once between compose and retime.
 
@@ -622,8 +750,14 @@ def validate(
     user so, and counting that same gap again as a `stop_count_satisfied`
     violation would send `repair` looking for a stop that provably does not
     exist. Decision logged in PROGRESS.md.
+
+    `relaxations` is the same rule applied to the other half of the ladder's
+    output, added in phase 05: a neighborhood or price ceiling the ladder
+    openly loosened must not come back as a `constraints_satisfied` violation
+    for the compromise the user has already been told about.
     """
     dropped = set(unfilled_slots or ())
+    relaxed_by_slot = relaxed_constraints_by_slot(relaxations)
     violations: list[Violation] = []
     caveats: list[str] = []
     unverified: list[str] = []
@@ -770,7 +904,10 @@ def validate(
     # rather than hiding behind a name lookup.
     db_backed: list[tuple[str, Callable[[Itinerary], float | None]]] = [
         ("temporal_coherence", temporal_coherence),
-        ("constraints_satisfied", constraints_satisfied),
+        # Wrapped rather than passed bare so the ladder's already-reported
+        # compromises reach it. The name is still looked up in module globals
+        # at call time, so substituting it in a test works exactly as before.
+        ("constraints_satisfied", lambda it: constraints_satisfied(it, relaxed_by_slot)),
     ]
     for name, fn in db_backed:
         try:

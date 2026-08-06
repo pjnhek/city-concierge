@@ -33,6 +33,7 @@ from app.llm import get_llm
 from app.pipeline.models import (
     Candidate,
     ComposedItinerary,
+    ComposedStop,
     Itinerary,
     PlanSpec,
     Relaxation,
@@ -48,6 +49,22 @@ _log = logging.getLogger(__name__)
 # out of order -- which shows up as scrambled prose in the browser. Awaiting
 # each delta also gives the transport natural backpressure.
 StreamCallback = Callable[[str], Awaitable[None]]
+
+
+def offered_candidate(
+    choice: ComposedStop, candidates: Mapping[int, list[Candidate]]
+) -> Candidate | None:
+    """The candidate behind one composed pick, or None if it was never offered.
+
+    Membership is checked against THAT SLOT's list, which is a different (and
+    stricter) question from `validate.hallucinated_stops`, whose rule is "in
+    any candidate list at all". Both are wanted: a place we never retrieved is
+    a fabrication, while a real place put in the wrong slot is a category
+    error. Public so the eval harness scores the model against the same rule
+    `hydrate` enforces, rather than a second reading of it.
+    """
+    offered = {c.place_id: c for c in candidates.get(choice.slot, [])}
+    return offered.get(choice.place_id)
 
 
 def hydrate(
@@ -67,8 +84,7 @@ def hydrate(
         if choice.slot in by_slot:
             _log.warning("composer emitted slot %s twice; keeping the first", choice.slot)
             continue
-        offered = {c.place_id: c for c in candidates.get(choice.slot, [])}
-        candidate = offered.get(choice.place_id)
+        candidate = offered_candidate(choice, candidates)
         if candidate is None:
             # Dropped rather than kept-and-flagged: an unoffered place_id has
             # no candidate behind it, so there is nothing to hydrate a Stop
@@ -88,7 +104,7 @@ def hydrate(
     )
 
 
-async def compose_itinerary(
+async def propose_itinerary(
     message: str,
     spec: PlanSpec,
     candidates: Mapping[int, list[Candidate]],
@@ -97,8 +113,17 @@ async def compose_itinerary(
     unfilled_slots: list[int] | None = None,
     stream_cb: StreamCallback | None = None,
     extra_instructions: str | None = None,
-) -> Itinerary:
-    """Pick the stops and write the narrative. One LLM call.
+) -> ComposedItinerary | None:
+    """LLM call #2, returning the model's PROPOSAL unhydrated. None on refusal.
+
+    Split out from `compose_itinerary` so the model's raw picks are observable
+    at a public seam. `hydrate` drops an unoffered `place_id` before anything
+    downstream can see it, which is exactly right for the request path and
+    exactly wrong for measuring the model: an eval that scores the hydrated
+    result reads 1.0 by construction and tells you nothing about whether the
+    prompt is working. The alternative was a second copy of this call inside
+    the eval harness, which is how v1's harness drifted away from production
+    twice (see `app/main.py:/chat/sync`).
 
     `stream_cb` receives narrative text as it arrives, for SSE passthrough. It
     is called with deltas of the NARRATIVE only; the caller never sees partial
@@ -130,10 +155,34 @@ async def compose_itinerary(
             model=llm.model,
             temperature=llm.temperature,
         )
-        composed = completion.choices[0].message.parsed
-    else:
-        composed = await _stream_composition(llm, messages, stream_cb)
+        return completion.choices[0].message.parsed
+    return await _stream_composition(llm, messages, stream_cb)
 
+
+async def compose_itinerary(
+    message: str,
+    spec: PlanSpec,
+    candidates: Mapping[int, list[Candidate]],
+    *,
+    relaxations: list[Relaxation] | None = None,
+    unfilled_slots: list[int] | None = None,
+    stream_cb: StreamCallback | None = None,
+    extra_instructions: str | None = None,
+) -> Itinerary:
+    """Pick the stops and write the narrative. One LLM call, then hydration.
+
+    The request path's entry point, and the only caller that matters for
+    behaviour: propose, then keep only what was actually offered.
+    """
+    composed = await propose_itinerary(
+        message,
+        spec,
+        candidates,
+        relaxations=relaxations,
+        unfilled_slots=unfilled_slots,
+        stream_cb=stream_cb,
+        extra_instructions=extra_instructions,
+    )
     if composed is None:
         raise ValueError("The model returned no itinerary for this request.")
     return hydrate(composed, spec, candidates)

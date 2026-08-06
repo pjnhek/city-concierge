@@ -32,8 +32,11 @@ import pytest
 from psycopg2.extras import RealDictCursor
 
 from app.db import get_conn
-from app.pipeline import retrieve
-from app.pipeline.models import PlanSpec, SlotSpec, UserConstraints
+from app.geo import haversine_m
+from app.pipeline import relax, retrieve
+from app.pipeline.filters import compile_filters
+from app.pipeline.models import Candidate, PlanSpec, SlotSpec, UserConstraints
+from app.pipeline.validate import category_matches
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("DATABASE_URL"),
@@ -176,6 +179,110 @@ async def test_a_highly_selective_filter_still_finds_the_rows_that_match():
     assert len(hits) == truth, (
         f"vector search found {len(hits)} of {truth} matching rows; "
         "filtered recall has regressed"
+    )
+
+
+# --- retrieval and validation must agree about what a family contains ---------
+
+
+@pytest.mark.parametrize("family", ["restaurant", "bar", "cafe", "dessert"])
+async def test_every_candidate_the_filter_offers_passes_the_category_check(family):
+    """The equivalence, asserted over the whole corpus rather than by reading.
+
+    `compile_filters` selects a family with `types[] && ... OR primary_type =
+    ANY(...)`; `validate.category_matches` decides whether a stop belongs to
+    it. If those two ever disagree, retrieval offers rows validation will
+    reject -- and because `category_compliance` is in `DROP_ON_VIOLATION`, the
+    composer picking one costs the user the stop.
+
+    They DID disagree: the check read `primary_type` alone against eighteen
+    hand-written values, so 801 rows across 121 primary types were offered and
+    then deleted. A reading-level test would not have caught it, and none of
+    the 581 tests in the suite did. This one asks the database.
+    """
+    filters = retrieve.SearchFilters(primary_type_family=family)
+    where_fragment, params = compile_filters(filters)
+    with get_conn() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            f"""
+            SELECT place_id, name, primary_type, types, source
+              FROM place_documents WHERE TRUE {where_fragment} LIMIT 400
+            """,  # noqa: S608
+            params,
+        )
+        rows = cur.fetchall()
+
+    assert len(rows) > 50, f"too few {family} rows to make this assertion meaningful"
+
+    rejected = [
+        row
+        for row in rows
+        if not category_matches(
+            family,
+            Candidate(
+                place_id=row["place_id"],
+                name=row["name"],
+                primary_type=row["primary_type"],
+                types=row["types"] or [],
+                source=row["source"],
+                open_at_target=True,
+            ),
+        )
+    ]
+    assert not rejected, (
+        f"{len(rejected)} of {len(rows)} rows the {family} filter offers are rejected by "
+        f"category_matches, e.g. "
+        f"{[(r['name'], r['primary_type']) for r in rejected[:5]]}"
+    )
+
+
+# --- a request that names no neighborhood searches the whole city -------------
+
+
+async def test_a_request_with_no_neighborhood_is_not_confined_to_one_corner():
+    """The first slot of an unlocated request must see the city, not a ring.
+
+    Retrieval used to fall back to the mean of every place's coordinates when
+    no neighborhood was named. `geo_scopes` starts at the TIGHTEST scope, so
+    that centroid became the FIRST rung: a 1 km circle in Mission Bay holding
+    82 of 5,855 places. It returned eight, cleared `min_candidates`, and the
+    ladder never advanced -- so the narrowing was not a relaxation and earned
+    no caveat. Every unlocated request in the city was answered out of the
+    same 82 places, silently. Found by the phase-05 retrieval evals, where six
+    unrelated city-wide queries all came back with the same Mission Bay
+    cluster; confirmed live, where "I want to see an art museum" returned an
+    American restaurant on Illinois Street.
+
+    Asserted against the centroid itself rather than against place names,
+    because the failure is geographic and this file's query vector is a fixed
+    corpus embedding (see the module docstring) -- there is no text-to-vector
+    relevance here to assert on. The user-visible consequence is measured by
+    `evals/run_retrieval.py`, which embeds real query text.
+    """
+    spec = _spec(
+        [SlotSpec(index=0, category="restaurant", query_text="dinner")],
+        neighborhood=None,
+        when=FRIDAY_EVENING,
+    )
+    result = await retrieve.retrieve_candidates(spec)
+
+    assert result.relaxations == [], "an unconstrained request should relax nothing"
+    located = [
+        (c.lat, c.lng) for c in result.candidates[0] if c.lat is not None and c.lng is not None
+    ]
+    assert len(located) >= 3
+
+    with get_conn() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("SELECT AVG(latitude) AS lat, AVG(longitude) AS lng FROM places_raw")
+        row = cur.fetchone()
+    centroid = (float(row["lat"]), float(row["lng"]))
+
+    # The old first rung was `RADIUS_LADDER_M[0]` around this point, so every
+    # candidate was inside it by construction. One outside proves it is gone.
+    furthest = max(haversine_m(centroid, point) for point in located)
+    assert furthest > relax.RADIUS_LADDER_M[0], (
+        f"every candidate is within {furthest:.0f} m of the corpus centroid; "
+        "the unlocated request is still being answered from one ring"
     )
 
 

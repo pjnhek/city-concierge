@@ -73,13 +73,18 @@ class PlaceHit(BaseModel):
     source: str
     similarity: float
     snippet: str | None = None
+    # Projected by every query, not just get_details. `validate.category_matches`
+    # asks the same question `compile_filters` compiles to SQL -- "does this row
+    # belong to the requested family" -- and that question is over BOTH columns.
+    # Reading only `primary_type` made validation reject 801 of the corpus's
+    # rows across 121 types that retrieval had deliberately offered.
+    types: list[str] = []
     # `nearby()` projects this; semantic_search and get_details do not. Default
     # None keeps both call paths compatible without forcing a separate model.
     dist_m: float | None = None
 
 
 class PlaceDetails(PlaceHit):
-    types: list[str] = []
     user_rating_count: int | None = None
     website_uri: str | None = None
     maps_uri: str | None = None
@@ -176,7 +181,7 @@ def semantic_search(
 
     sql = f"""
         SELECT
-            place_id, name, primary_type, formatted_address,
+            place_id, name, primary_type, types, formatted_address,
             latitude, longitude, rating, price_level, business_status,
             source,
             1 - (embedding <=> %s::vector) AS similarity,
@@ -224,7 +229,7 @@ def nearby(
         ),
         candidates AS (
             SELECT
-                pd.place_id, pd.name, pd.primary_type, pd.formatted_address,
+                pd.place_id, pd.name, pd.primary_type, pd.types, pd.formatted_address,
                 pd.latitude, pd.longitude, pd.rating, pd.price_level,
                 pd.business_status, pd.source,
                 LEFT(pd.embedding_text, 400) AS snippet,
@@ -234,7 +239,7 @@ def nearby(
             {where_fragment}
         )
         SELECT
-            place_id, name, primary_type, formatted_address,
+            place_id, name, primary_type, types, formatted_address,
             latitude, longitude, rating, price_level, business_status,
             source,
             0.0 AS similarity,
@@ -312,12 +317,6 @@ def get_details_many(place_ids: list[str]) -> dict[str, PlaceDetails]:
 #     genuinely does want nearest-first.
 # ---------------------------------------------------------------------------
 
-# Fallback anchor when a request names no neighborhood: the centre of the
-# corpus, computed once per process rather than hard-coded, so it stays right
-# if the ingest area ever changes.
-_CORPUS_CENTER_SQL = "SELECT AVG(latitude) AS lat, AVG(longitude) AS lng FROM places_raw"
-
-
 def neighborhood_center(neighborhood: str) -> tuple[float, float] | None:
     """Centroid of the places in a neighborhood, or None if it matches nothing.
 
@@ -344,15 +343,11 @@ def neighborhood_center(neighborhood: str) -> tuple[float, float] | None:
     return (float(rows[0]["lat"]), float(rows[0]["lng"]))
 
 
-def corpus_center() -> tuple[float, float] | None:
-    rows = _execute(_CORPUS_CENTER_SQL, [])
-    if not rows or rows[0]["lat"] is None:
-        return None
-    return (float(rows[0]["lat"]), float(rows[0]["lng"]))
-
-
 # Terms that bind the one dietary column places_raw has, `serves_vegetarian`.
-_VEGETARIAN_TERMS: frozenset[str] = frozenset(
+# Public alongside ENFORCEABLE_DIETARY below: the offline eval's reference
+# sets have to reproduce the same structural gate retrieval applied, and a
+# second hand-written copy of this list is how the two would drift.
+VEGETARIAN_TERMS: frozenset[str] = frozenset(
     {"vegan", "vegetarian", "plant-based", "plant based"}
 )
 
@@ -406,7 +401,7 @@ def _base_filters(spec: PlanSpec, slot: SlotSpec, eta: datetime) -> SearchFilter
         filters = filters.model_copy(
             update={"min_user_rating_count": constraints.min_user_rating_count}
         )
-    if any(term.lower() in _VEGETARIAN_TERMS for term in slot.dietary):
+    if any(term.lower() in VEGETARIAN_TERMS for term in slot.dietary):
         filters = filters.model_copy(update={"serves_vegetarian": True})
     # Shared with `validate.category_matches` via `family_for_request`. This
     # used to be a private bare-name lookup here, which meant retrieval and
@@ -438,6 +433,7 @@ def _to_candidate(hit: PlaceHit) -> Candidate:
         place_id=hit.place_id,
         name=hit.name,
         primary_type=hit.primary_type,
+        types=list(hit.types),
         address=hit.formatted_address,
         rating=hit.rating,
         price_level=price_level_to_rank(hit.price_level),
@@ -548,11 +544,28 @@ async def retrieve_candidates(spec: PlanSpec) -> RetrievalResult:
     )
     vectors = dict(zip(wanted, embeddings, strict=True))
 
-    anchor = None
+    # An anchor is only ever a place the USER put on the map: the neighborhood
+    # they named, or (below) the first stop we picked for them. There is
+    # deliberately no fallback centre.
+    #
+    # There used to be one -- the mean of every place's coordinates -- and it
+    # was a silent geographic filter on every request that named no
+    # neighborhood. `geo_scopes` starts at the tightest ring, so with no
+    # neighborhood the FIRST rung became a 1 km circle around that centroid,
+    # which lands in Mission Bay and holds 82 of the corpus's 5,855 places.
+    # The rung returned eight of them, cleared `min_candidates`, and the ladder
+    # stopped -- so the narrowing was never a relaxation and never earned a
+    # caveat. "I want to see an art museum" came back with an American
+    # restaurant on Illinois Street, described as having "a nice cultural
+    # feel", while 197 museums and galleries sat outside the ring. Found by
+    # the phase-05 retrieval evals, and confirmed against the live pipeline.
+    #
+    # A request that names no neighborhood has not asked for a tight ring, so
+    # its first slot searches the city. Compactness is still handled, by the
+    # real anchor: slots 1..n hang off slot 0's pick.
+    anchor: tuple[float, float] | None = None
     if spec.constraints.neighborhood:
         anchor = await asyncio.to_thread(neighborhood_center, spec.constraints.neighborhood)
-    if anchor is None:
-        anchor = await asyncio.to_thread(corpus_center)
 
     candidates: dict[int, list[Candidate]] = {}
     relaxations: list[Relaxation] = []
@@ -637,8 +650,8 @@ __all__ = [
     "ALLOWED_EMBEDDING_TABLES",
     "PlaceDetails",
     "PlaceHit",
+    "VEGETARIAN_TERMS",
     "_VIEW_FOR_TABLE",
-    "corpus_center",
     "get_details",
     "get_details_many",
     "nearby",

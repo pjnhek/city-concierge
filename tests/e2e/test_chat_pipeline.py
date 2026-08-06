@@ -271,6 +271,43 @@ class TestSseContract:
         assert restored.stops
         assert restored.narrative
 
+    def test_done_carries_relaxations_structurally_and_they_agree_with_the_caveats(
+        self, pipeline, client
+    ):
+        """The transport half of phase 05's `relaxation_reported` gate.
+
+        The ladder is forced to fire rather than hoped to: an ordinary Mission
+        request retrieves cleanly, so asserting on whatever happened would pass
+        on an empty list and prove nothing. `min_rating=4.9` leaves the corpus
+        two bars in the Mission District against `min_candidates=3`, so the
+        radius rung provably runs -- and it is a real count against the real
+        5,855 places, not a stubbed one.
+
+        Raising `min_candidates` past `k` would NOT work and is worth recording:
+        no rung can return more than `k` rows, so every rung ties, `_fill_slot`
+        keeps the base rung as `best`, and the ladder correctly reports that it
+        relaxed nothing.
+        """
+        pipeline.parsed = ParsedRequest(
+            neighborhood="Mission District",
+            min_rating=4.9,
+            start_time=TimeHint(day_offset=1, hour=19, minute=0),
+            slots=[
+                ParsedSlot(category="restaurant", query_text="dinner"),
+                ParsedSlot(category="bar", query_text="drinks"),
+            ],
+        )
+
+        events = _post_sse(client)
+        _, done = next(e for e in events if e[0] == "done")
+
+        assert done["relaxations"], "the ladder ran but reported nothing structurally"
+        for relaxation in done["relaxations"]:
+            assert {"slot", "step", "detail"} <= set(relaxation)
+            assert any(
+                relaxation["detail"] in caveat for caveat in done["caveats"]
+            ), f"relaxation {relaxation['step']!r} never reached the user in prose"
+
     def test_narrative_deltas_reassemble_into_the_narrative(self, pipeline, client):
         # The fake composer does not stream (it has no stream() method), so
         # this asserts the non-streaming path still delivers the narrative in

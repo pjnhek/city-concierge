@@ -17,6 +17,7 @@ from app.pipeline.models import (
     Candidate,
     Itinerary,
     PlanSpec,
+    Relaxation,
     RetrievalResult,
     SlotSpec,
     Stop,
@@ -614,3 +615,129 @@ class TestASilentlyShortItineraryIsAccountedFor:
 
         assert result.itinerary.narrative == "An evening."
         assert result.caveats == []
+
+
+class TestAnOverBudgetWalkIsNotSilent:
+    """The user said ten minutes; the route was 1.2 km and nothing said so.
+
+    `walking_budget_respected` and `geographic_coherence` both fired and both
+    were inert: they carry `slot=None`, so `repair` and the drop rule skip
+    them, and neither is in `RETRY_WORTH_IT`. The violation names reached
+    `/chat/sync` as `unresolved_checks`, which nothing renders. Live, the
+    narrative went on to tell the user it had kept the evening "within your
+    walking limit". Found by the phase-05 compose evals.
+    """
+
+    @pytest.fixture
+    def far_apart(self, stages, monkeypatch):
+        """Two stops ~1.5 km apart against an 800 m budget, via real geometry."""
+
+        def _spec_800() -> PlanSpec:
+            return PlanSpec(
+                start_time=NOW,
+                constraints=UserConstraints(walking_budget_m=800),
+                slots=[
+                    SlotSpec(index=0, category="restaurant", query_text="dinner"),
+                    SlotSpec(index=1, category="dessert", query_text="dessert"),
+                ],
+            )
+
+        async def parse_request(*_a, **_kw):
+            return _spec_800()
+
+        async def retrieve(_spec):
+            return RetrievalResult(candidates={0: [_candidate(PID_A)], 1: [_candidate(PID_B)]})
+
+        far = Itinerary(
+            constraints=UserConstraints(walking_budget_m=800),
+            stops=[
+                Stop(
+                    slot=0, place_id=PID_A, name="Dinner place", rationale="A restaurant.",
+                    source="google_places", latitude=37.7600, longitude=-122.4200,
+                ),
+                Stop(
+                    slot=1, place_id=PID_B, name="Dessert place", rationale="A dessert shop.",
+                    source="google_places", latitude=37.7735, longitude=-122.4200,
+                ),
+            ],
+            narrative="An evening.",
+        )
+
+        async def compose(*_a, **_kw):
+            return far
+
+        monkeypatch.setattr(run_module, "parse_request", parse_request)
+        monkeypatch.setattr(run_module, "retrieve_candidates", retrieve)
+        monkeypatch.setattr(run_module, "compose_itinerary", compose)
+        return stages
+
+    async def test_the_caveat_names_the_real_distance_and_the_budget(self, far_apart):
+        result = await run_pipeline("dinner then dessert, ten minutes walk max", None, NOW)
+
+        walk = [c for c in result.caveats if "walking between your stops" in c]
+        assert walk, f"an over-budget route shipped with no caveat: {result.caveats}"
+        assert "1.5 km" in walk[0]
+        assert "800 m" in walk[0]
+
+    async def test_a_route_inside_the_budget_says_nothing(self, stages):
+        # The control. Every stop in `stages` shares one coordinate, so the
+        # walk is zero and there is nothing to report.
+        result = await run_pipeline("drinks", None, NOW)
+
+        assert not any("walking between your stops" in c for c in result.caveats)
+
+
+class TestRelaxationsAreCarriedStructurally:
+    """The machine-readable half of the honesty story.
+
+    `caveats` is prose, and prose is what a client renders, not what it can
+    branch on. Phase 05's `relaxation_reported` gate compares the two lists
+    against each other, so a run that reported a relaxation only in English
+    would look identical to one that reported nothing.
+    """
+
+    @pytest.fixture
+    def relaxed(self, stages, monkeypatch):
+        applied = [
+            Relaxation(slot=0, step="radius", detail="looked beyond the Mission"),
+            Relaxation(slot=0, step="price", detail="included places one level up"),
+        ]
+
+        async def retrieve(_spec):
+            return RetrievalResult(
+                candidates={0: [_candidate(PID_A), _candidate(PID_B)]},
+                relaxations=applied,
+            )
+
+        monkeypatch.setattr(run_module, "retrieve_candidates", retrieve)
+        return applied
+
+    async def test_every_applied_relaxation_reaches_the_result(self, relaxed):
+        result = await run_pipeline("drinks", None, NOW)
+
+        assert result.relaxations == relaxed
+
+    async def test_the_structured_list_and_the_prose_describe_the_same_things(
+        self, relaxed
+    ):
+        # The property the gate actually asserts: no relaxation is carried in
+        # one channel and dropped from the other.
+        result = await run_pipeline("drinks", None, NOW)
+
+        for relaxation in result.relaxations:
+            assert any(relaxation.detail in caveat for caveat in result.caveats)
+
+    async def test_they_survive_the_nothing_was_found_path(self, stages, monkeypatch):
+        # The early return for "no candidates anywhere" builds its own
+        # PipelineResult and originally skipped this field entirely, which is
+        # the one case where the user most needs to know how hard we looked.
+        dropped = Relaxation(slot=0, step="slot_dropped", detail="could not find anything")
+
+        async def retrieve(_spec):
+            return RetrievalResult(relaxations=[dropped], unfilled_slots=[0])
+
+        monkeypatch.setattr(run_module, "retrieve_candidates", retrieve)
+        result = await run_pipeline("drinks", None, NOW)
+
+        assert result.itinerary.stops == []
+        assert result.relaxations == [dropped]

@@ -1,0 +1,333 @@
+# Retrieval golden set - 32 authored cases.
+#
+# THESE QUERIES ARE AUTHORED, NOT OBSERVED. The original plan called for mining
+# the ~30 most common real demand patterns out of `user_query_log`. That table
+# is empty (count(*) = 0, verified in phase 01); it was never populated in v1,
+# so there is no observed query distribution to inherit, and no number derived
+# from this file may be presented as real user demand. What the set IS: v1's
+# `configs/eval_queries.yaml` as the seed, spread deliberately across the
+# corpus's own distribution - 15 neighborhoods plus a city-wide split, all four
+# category families plus the no-family path, three price bands, a rating floor,
+# a dietary requirement, and morning through late night.
+#
+# `reference` is what a human says the query means, in the schema's own
+# vocabulary. `evals/reference.py` turns it into SQL over place_documents,
+# applies the same structural gate retrieval applies (quality floors, opening
+# hours at start_time, price ceiling, neighborhood, category family), and the
+# resulting rows are the acceptable answers. `expected_place_ids` is that set,
+# frozen after review; every runner re-derives it and reports drift rather than
+# silently rescoring against a corpus that moved.
+#
+# Every reference set was sized before freezing: none has fewer than three
+# members, because a one-member reference makes hit@5 a coin flip on which
+# place the ranker happened to put fifth.
+#
+# start_time is fixed and absolute on purpose: opening hours are keyed by day
+# of week, so 2026-08-12 (a Wednesday) makes every case reproducible forever.
+
+cases:
+  # --- restaurants: cuisine x neighborhood -----------------------------------
+  - id: mission_tacos_lunch
+    query_text: casual tacos
+    category: restaurant
+    neighborhood: Mission District
+    start_time: 2026-08-12T12:30:00-07:00
+    reference:
+      primary_types: [Mexican Restaurant]
+    tags: [restaurant, lunch, mission]
+
+  - id: north_beach_italian_dinner
+    query_text: italian dinner
+    category: restaurant
+    neighborhood: North Beach
+    price_max: 3
+    start_time: 2026-08-12T19:00:00-07:00
+    reference:
+      primary_types: [Italian Restaurant]
+    tags: [restaurant, dinner, north_beach, price_band]
+
+  - id: japantown_ramen
+    query_text: ramen
+    category: restaurant
+    neighborhood: Japantown
+    start_time: 2026-08-12T19:00:00-07:00
+    reference:
+      primary_types: [Ramen Restaurant, Japanese Restaurant]
+    tags: [restaurant, dinner, japantown]
+
+  - id: chinatown_dim_sum
+    query_text: dim sum
+    category: restaurant
+    neighborhood: Chinatown
+    start_time: 2026-08-12T12:00:00-07:00
+    reference:
+      primary_types: [Dim Sum Restaurant, Chinese Restaurant]
+    tags: [restaurant, lunch, chinatown]
+
+  - id: inner_richmond_korean
+    query_text: korean barbecue
+    category: restaurant
+    neighborhood: Inner Richmond
+    start_time: 2026-08-12T19:00:00-07:00
+    reference:
+      primary_types: [Korean Restaurant]
+    tags: [restaurant, dinner, inner_richmond]
+
+  - id: inner_richmond_indian
+    query_text: indian curry
+    category: restaurant
+    neighborhood: Inner Richmond
+    start_time: 2026-08-12T19:00:00-07:00
+    reference:
+      primary_types: [Indian Restaurant]
+    tags: [restaurant, dinner, inner_richmond]
+
+  - id: soma_sushi
+    query_text: sushi
+    category: restaurant
+    neighborhood: SoMa
+    start_time: 2026-08-12T19:00:00-07:00
+    reference:
+      primary_types: [Sushi Restaurant, Japanese Restaurant]
+    tags: [restaurant, dinner, soma]
+
+  - id: tenderloin_pho
+    query_text: pho and vietnamese noodles
+    category: restaurant
+    neighborhood: Tenderloin
+    start_time: 2026-08-12T12:30:00-07:00
+    reference:
+      primary_types: [Vietnamese Restaurant]
+    tags: [restaurant, lunch, tenderloin]
+
+  - id: fishermans_wharf_seafood
+    query_text: seafood dinner
+    category: restaurant
+    neighborhood: Fisherman's Wharf
+    start_time: 2026-08-12T19:00:00-07:00
+    reference:
+      primary_types: [Seafood Restaurant]
+    tags: [restaurant, dinner, fishermans_wharf]
+
+  - id: nob_hill_pizza
+    query_text: pizza
+    category: restaurant
+    neighborhood: Lower Nob Hill
+    start_time: 2026-08-12T19:00:00-07:00
+    reference:
+      primary_types: [Pizza Restaurant]
+    tags: [restaurant, dinner, nob_hill]
+
+  - id: outer_sunset_thai
+    query_text: thai curry
+    category: restaurant
+    neighborhood: Outer Sunset
+    start_time: 2026-08-12T19:00:00-07:00
+    reference:
+      primary_types: [Thai Restaurant]
+    tags: [restaurant, dinner, outer_sunset]
+
+  - id: citywide_mediterranean
+    query_text: mediterranean small plates
+    category: restaurant
+    start_time: 2026-08-12T19:00:00-07:00
+    reference:
+      primary_types: [Mediterranean Restaurant, Greek Restaurant, Middle Eastern Restaurant]
+    tags: [restaurant, dinner, citywide]
+
+  # The query was first written as "quick cheap lunch", which was a bad eval
+  # case rather than a hard one: the Financial District has ~60 places under
+  # $$ open at 12:30 across 24 primary types, and MIXT Salads and sweetgreen -
+  # which is what retrieval returned - answer it correctly. A broad query with
+  # a narrow reference produces a permanent MISS for a non-bug, and a suite
+  # with a permanent MISS in it teaches you to skim past misses. Sharpened the
+  # QUERY so the reference can stay tight, rather than widening the reference
+  # until any cheap lunch counts, which would make the case assert nothing.
+  - id: financial_district_sandwich_lunch
+    query_text: sandwich shop for a quick lunch
+    category: restaurant
+    neighborhood: Financial District
+    price_max: 2
+    start_time: 2026-08-12T12:30:00-07:00
+    reference:
+      primary_types: [Sandwich Shop, Deli]
+    tags: [restaurant, lunch, financial_district, price_band]
+
+  - id: citywide_upscale_dinner
+    query_text: upscale tasting menu dinner
+    category: restaurant
+    price_max: 4
+    start_time: 2026-08-12T19:00:00-07:00
+    reference:
+      primary_types: [Fine Dining Restaurant]
+    tags: [restaurant, dinner, citywide, price_band]
+
+  - id: citywide_brunch
+    query_text: brunch and eggs
+    category: restaurant
+    start_time: 2026-08-12T11:00:00-07:00
+    reference:
+      primary_types: [Breakfast Restaurant, Brunch Restaurant]
+    tags: [restaurant, brunch, citywide]
+
+  - id: citywide_vegan_lunch
+    query_text: vegan lunch
+    category: restaurant
+    dietary: [vegan]
+    start_time: 2026-08-12T12:30:00-07:00
+    reference:
+      primary_types: [Vegan Restaurant, Vegetarian Restaurant]
+    tags: [restaurant, lunch, citywide, dietary]
+
+  - id: mission_burritos_late
+    query_text: burritos late night
+    category: restaurant
+    neighborhood: Mission District
+    start_time: 2026-08-12T22:00:00-07:00
+    reference:
+      primary_types: [Mexican Restaurant]
+    tags: [restaurant, late_night, mission]
+
+  - id: bernal_heights_highly_rated_dinner
+    query_text: well reviewed neighborhood dinner
+    category: restaurant
+    neighborhood: Bernal Heights
+    min_rating: 4.5
+    start_time: 2026-08-12T19:00:00-07:00
+    reference:
+      primary_types:
+        [Restaurant, American Restaurant, Italian Restaurant, Mexican Restaurant]
+    tags: [restaurant, dinner, bernal_heights, rating_floor]
+
+  # --- bars ------------------------------------------------------------------
+  - id: castro_cocktails
+    query_text: cocktail bar
+    category: bar
+    neighborhood: The Castro
+    start_time: 2026-08-12T21:00:00-07:00
+    # The Castro has fifteen bars open at 21:00 and not one row whose
+    # primary_type is literally 'Cocktail Bar', so the reference is the bars
+    # a person asking for cocktails would accept.
+    reference:
+      primary_types: [Cocktail Bar, Bar]
+    tags: [bar, late_night, castro]
+
+  - id: mission_beer_bar
+    query_text: neighborhood bar for a beer
+    category: bar
+    neighborhood: Mission District
+    start_time: 2026-08-12T21:00:00-07:00
+    reference:
+      primary_types: [Bar, Pub, Sports Bar]
+    tags: [bar, late_night, mission]
+
+  - id: hayes_valley_drinks
+    query_text: somewhere for drinks
+    category: bar
+    neighborhood: Hayes Valley
+    start_time: 2026-08-12T19:30:00-07:00
+    reference:
+      primary_types: [Bar, Cocktail Bar, Wine Bar, Pub]
+    tags: [bar, evening, hayes_valley]
+
+  - id: mission_wine_bar
+    query_text: wine bar
+    category: bar
+    neighborhood: Mission District
+    start_time: 2026-08-12T19:30:00-07:00
+    reference:
+      primary_types: [Wine Bar]
+    tags: [bar, evening, mission]
+
+  - id: north_beach_dive_bar
+    query_text: old school dive bar
+    category: bar
+    neighborhood: North Beach
+    price_max: 2
+    start_time: 2026-08-12T21:30:00-07:00
+    reference:
+      primary_types: [Bar, Pub]
+    tags: [bar, late_night, north_beach, price_band]
+
+  # --- cafes -----------------------------------------------------------------
+  - id: outer_sunset_coffee
+    query_text: coffee shop to sit and work
+    category: cafe
+    neighborhood: Outer Sunset
+    start_time: 2026-08-12T09:00:00-07:00
+    reference:
+      primary_types: [Coffee Shop, Cafe]
+    tags: [cafe, morning, outer_sunset]
+
+  - id: north_beach_espresso
+    query_text: espresso
+    category: cafe
+    neighborhood: North Beach
+    start_time: 2026-08-12T09:00:00-07:00
+    reference:
+      primary_types: [Coffee Shop, Cafe]
+    tags: [cafe, morning, north_beach]
+
+  - id: bernal_heights_cafe
+    query_text: cafe with pastries
+    category: cafe
+    neighborhood: Bernal Heights
+    start_time: 2026-08-12T10:00:00-07:00
+    reference:
+      primary_types: [Cafe, Coffee Shop]
+    tags: [cafe, morning, bernal_heights]
+
+  - id: citywide_tea_house
+    query_text: tea house
+    category: cafe
+    start_time: 2026-08-12T15:00:00-07:00
+    reference:
+      primary_types: [Tea House]
+    tags: [cafe, afternoon, citywide]
+
+  # --- dessert ---------------------------------------------------------------
+  - id: mission_ice_cream
+    query_text: ice cream
+    category: dessert
+    neighborhood: Mission District
+    start_time: 2026-08-12T20:00:00-07:00
+    reference:
+      primary_types: [Ice Cream Shop]
+    tags: [dessert, evening, mission]
+
+  - id: north_beach_bakery
+    query_text: bakery pastries
+    category: dessert
+    neighborhood: North Beach
+    start_time: 2026-08-12T09:00:00-07:00
+    reference:
+      primary_types: [Bakery]
+    tags: [dessert, morning, north_beach]
+
+  - id: noe_valley_dessert
+    query_text: dessert after dinner
+    category: dessert
+    neighborhood: Noe Valley
+    start_time: 2026-08-12T20:00:00-07:00
+    reference:
+      primary_types: [Dessert Shop, Bakery, Ice Cream Shop, Donut Shop]
+    tags: [dessert, evening, noe_valley]
+
+  # --- no category family: the abstaining path ------------------------------
+  # `family_for_request('attraction')` is None, so no primary_type_family
+  # filter binds and the vector search is answering on its own.
+  - id: citywide_park_walk
+    query_text: park to walk around
+    category: attraction
+    start_time: 2026-08-12T15:00:00-07:00
+    reference:
+      primary_types: [Park, City Park, National Park, State Park]
+    tags: [attraction, afternoon, citywide, no_family]
+
+  - id: citywide_art_museum
+    query_text: art museum
+    category: attraction
+    start_time: 2026-08-12T14:00:00-07:00
+    reference:
+      primary_types: [Museum, Art Gallery]
+    tags: [attraction, afternoon, citywide, no_family]
