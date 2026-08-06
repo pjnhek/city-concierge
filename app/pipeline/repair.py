@@ -84,6 +84,7 @@ def hydrate_stop(candidate: Candidate, slot: int, rationale: str) -> Stop:
         latitude=candidate.lat,
         longitude=candidate.lng,
         primary_type=candidate.primary_type,
+        types=list(candidate.types),
         planned_duration_min=default_duration_for(candidate.primary_type),
     )
 
@@ -115,13 +116,13 @@ def _pick_substitute(
 ) -> Candidate | None:
     """The next unused candidate, preferring one that will not immediately fail.
 
-    Retrieval's category filter matches a place whose `types[]` array contains
-    a family member, while `validate.category_matches` reads `primary_type`
-    alone. The two disagree by design -- the array is deliberately broad, so
-    "drinks" surfaces a restaurant with a real bar in it -- but the practical
-    effect is that a bar slot's candidate list can contain a "Californian
-    Restaurant". Substituting one of those in trades a rationale violation for
-    a category violation and burns the bounded retry to discover it.
+    Retrieval's family filter and `validate.category_matches` now evaluate the
+    same predicate over the same two columns, so a candidate list no longer
+    contains rows validation is guaranteed to reject. It can still contain a
+    row that matches the family only through its `types[]` array -- a
+    "Californian Restaurant" carrying `bar` -- which passes the family check
+    but can still fail `category_compliance_strict` when the slot named a
+    cuisine.
 
     So matching candidates are tried first. If none match, an unused candidate
     is still better than leaving the stop broken: the mismatch is then
@@ -130,7 +131,7 @@ def _pick_substitute(
     unused = [c for c in options if c.place_id not in used]
     if category is not None:
         preferred = next(
-            (c for c in unused if category_matches(category, c.primary_type)), None
+            (c for c in unused if category_matches(category, c)), None
         )
         if preferred is not None:
             return preferred

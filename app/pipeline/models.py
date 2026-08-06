@@ -145,6 +145,10 @@ class Stop(BaseModel):
     latitude: float | None = None
     longitude: float | None = None
     primary_type: str | None = None
+    # Google's types[] array, copied from the candidate. Category compliance is
+    # decided over this AND `primary_type`, the same pair the retrieval filter
+    # matches on, so the two cannot disagree about what a family contains.
+    types: list[str] = Field(default_factory=list)
     booking_url: str | None = None
     booking_provider: BookingProvider | None = None
 
@@ -258,6 +262,7 @@ class Candidate(BaseModel):
     place_id: str
     name: str
     primary_type: str | None = None
+    types: list[str] = Field(default_factory=list)
     address: str | None = None
     rating: float | None = None
     price_level: int | None = None  # 0..4 rank, via price_level_to_rank

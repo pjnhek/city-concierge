@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from app.pipeline import validate
-from app.pipeline.models import Itinerary, Stop, UserConstraints
+from app.pipeline.models import Itinerary, Relaxation, Stop, UserConstraints
 
 # --- DB fakes -----------------------------------------------------------------
 
@@ -357,6 +357,58 @@ def test_constraints_satisfied_partial(patch_db) -> None:
     )
     # 3 of 4 expressed constraints satisfied = 0.75
     assert validate.constraints_satisfied(itinerary) == pytest.approx(0.75)
+
+
+def test_constraints_satisfied_skips_a_constraint_the_ladder_already_reported(
+    patch_db,
+) -> None:
+    """A compromise the user was told about is not also a violation.
+
+    The ladder widened past Bayview and said so in a caveat; scoring the
+    resulting stop as a neighborhood miss reports the same thing twice, once
+    as an apology and once as a fault. Same rule `validate`'s `unfilled_slots`
+    argument already applies to the ladder's other output.
+    """
+    rows = [
+        [
+            {
+                "place_id": "ChIJtest_p1_aaaaaaaa",
+                "price_rank": 2,
+                "rating": 4.5,
+                "user_rating_count": 200,
+                "neighborhood": "Dogpatch",  # not what was asked for
+                "formatted_address": "x",
+            }
+        ]
+    ]
+    itinerary = Itinerary(
+        constraints=UserConstraints(neighborhood="Bayview", price_level_max=3),
+        stops=[_stop("ChIJtest_p1_aaaaaaaa")],
+    )
+
+    patch_db(rows)
+    # Unreported: one of two expressed constraints missed.
+    assert validate.constraints_satisfied(itinerary) == pytest.approx(0.5)
+
+    patch_db(rows)
+    relaxed = validate.relaxed_constraints_by_slot(
+        [Relaxation(slot=0, step="radius", detail="looked beyond Bayview")]
+    )
+    # Reported: the neighborhood is out of scope, price still counts and passes.
+    assert validate.constraints_satisfied(itinerary, relaxed) == 1.0
+
+
+def test_a_softened_query_relaxes_no_scored_constraint(patch_db) -> None:
+    # Only `radius` and `price` give up something this scorer measures.
+    # `specificity` rewrites the query text and `slot_dropped` removes the
+    # stop; treating either as an excuse would silently stop scoring a
+    # constraint the user never conceded.
+    assert validate.relaxed_constraints_by_slot(
+        [
+            Relaxation(slot=0, step="specificity", detail="broadened the search"),
+            Relaxation(slot=1, step="slot_dropped", detail="could not find anything"),
+        ]
+    ) == {}
 
 
 def test_constraints_satisfied_neighborhood_falls_back_to_address(patch_db) -> None:

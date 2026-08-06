@@ -73,13 +73,18 @@ class PlaceHit(BaseModel):
     source: str
     similarity: float
     snippet: str | None = None
+    # Projected by every query, not just get_details. `validate.category_matches`
+    # asks the same question `compile_filters` compiles to SQL -- "does this row
+    # belong to the requested family" -- and that question is over BOTH columns.
+    # Reading only `primary_type` made validation reject 801 of the corpus's
+    # rows across 121 types that retrieval had deliberately offered.
+    types: list[str] = []
     # `nearby()` projects this; semantic_search and get_details do not. Default
     # None keeps both call paths compatible without forcing a separate model.
     dist_m: float | None = None
 
 
 class PlaceDetails(PlaceHit):
-    types: list[str] = []
     user_rating_count: int | None = None
     website_uri: str | None = None
     maps_uri: str | None = None
@@ -176,7 +181,7 @@ def semantic_search(
 
     sql = f"""
         SELECT
-            place_id, name, primary_type, formatted_address,
+            place_id, name, primary_type, types, formatted_address,
             latitude, longitude, rating, price_level, business_status,
             source,
             1 - (embedding <=> %s::vector) AS similarity,
@@ -224,7 +229,7 @@ def nearby(
         ),
         candidates AS (
             SELECT
-                pd.place_id, pd.name, pd.primary_type, pd.formatted_address,
+                pd.place_id, pd.name, pd.primary_type, pd.types, pd.formatted_address,
                 pd.latitude, pd.longitude, pd.rating, pd.price_level,
                 pd.business_status, pd.source,
                 LEFT(pd.embedding_text, 400) AS snippet,
@@ -234,7 +239,7 @@ def nearby(
             {where_fragment}
         )
         SELECT
-            place_id, name, primary_type, formatted_address,
+            place_id, name, primary_type, types, formatted_address,
             latitude, longitude, rating, price_level, business_status,
             source,
             0.0 AS similarity,
@@ -428,6 +433,7 @@ def _to_candidate(hit: PlaceHit) -> Candidate:
         place_id=hit.place_id,
         name=hit.name,
         primary_type=hit.primary_type,
+        types=list(hit.types),
         address=hit.formatted_address,
         rating=hit.rating,
         price_level=price_level_to_rank(hit.price_level),

@@ -34,7 +34,9 @@ from psycopg2.extras import RealDictCursor
 from app.db import get_conn
 from app.geo import haversine_m
 from app.pipeline import relax, retrieve
-from app.pipeline.models import PlanSpec, SlotSpec, UserConstraints
+from app.pipeline.filters import compile_filters
+from app.pipeline.models import Candidate, PlanSpec, SlotSpec, UserConstraints
+from app.pipeline.validate import category_matches
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("DATABASE_URL"),
@@ -177,6 +179,60 @@ async def test_a_highly_selective_filter_still_finds_the_rows_that_match():
     assert len(hits) == truth, (
         f"vector search found {len(hits)} of {truth} matching rows; "
         "filtered recall has regressed"
+    )
+
+
+# --- retrieval and validation must agree about what a family contains ---------
+
+
+@pytest.mark.parametrize("family", ["restaurant", "bar", "cafe", "dessert"])
+async def test_every_candidate_the_filter_offers_passes_the_category_check(family):
+    """The equivalence, asserted over the whole corpus rather than by reading.
+
+    `compile_filters` selects a family with `types[] && ... OR primary_type =
+    ANY(...)`; `validate.category_matches` decides whether a stop belongs to
+    it. If those two ever disagree, retrieval offers rows validation will
+    reject -- and because `category_compliance` is in `DROP_ON_VIOLATION`, the
+    composer picking one costs the user the stop.
+
+    They DID disagree: the check read `primary_type` alone against eighteen
+    hand-written values, so 801 rows across 121 primary types were offered and
+    then deleted. A reading-level test would not have caught it, and none of
+    the 581 tests in the suite did. This one asks the database.
+    """
+    filters = retrieve.SearchFilters(primary_type_family=family)
+    where_fragment, params = compile_filters(filters)
+    with get_conn() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            f"""
+            SELECT place_id, name, primary_type, types, source
+              FROM place_documents WHERE TRUE {where_fragment} LIMIT 400
+            """,  # noqa: S608
+            params,
+        )
+        rows = cur.fetchall()
+
+    assert len(rows) > 50, f"too few {family} rows to make this assertion meaningful"
+
+    rejected = [
+        row
+        for row in rows
+        if not category_matches(
+            family,
+            Candidate(
+                place_id=row["place_id"],
+                name=row["name"],
+                primary_type=row["primary_type"],
+                types=row["types"] or [],
+                source=row["source"],
+                open_at_target=True,
+            ),
+        )
+    ]
+    assert not rejected, (
+        f"{len(rejected)} of {len(rows)} rows the {family} filter offers are rejected by "
+        f"category_matches, e.g. "
+        f"{[(r['name'], r['primary_type']) for r in rejected[:5]]}"
     )
 
 

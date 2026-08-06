@@ -99,7 +99,9 @@ def db_ok(monkeypatch):
     fake cursor; here they only need to not interfere.
     """
     monkeypatch.setattr(validate_module, "temporal_coherence", lambda _it: 1.0)
-    monkeypatch.setattr(validate_module, "constraints_satisfied", lambda _it: 1.0)
+    monkeypatch.setattr(
+        validate_module, "constraints_satisfied", lambda _it, *_a, **_kw: 1.0
+    )
 
 
 @pytest.fixture
@@ -339,7 +341,9 @@ class TestTemporalCoherence:
     """
 
     def test_a_closed_stop_is_attributed_to_its_own_slot(self, monkeypatch):
-        monkeypatch.setattr(validate_module, "constraints_satisfied", lambda _it: 1.0)
+        monkeypatch.setattr(
+        validate_module, "constraints_satisfied", lambda _it, *_a, **_kw: 1.0
+    )
         monkeypatch.setattr(validate_module, "temporal_coherence", lambda _it: 0.5)
         shut = _stop(PID_B, 1, arrival_time=NOW + timedelta(hours=3))
         monkeypatch.setattr(validate_module, "closed_at_arrival", lambda _stops: [shut])
@@ -359,7 +363,9 @@ class TestTemporalCoherence:
         the closed venue ships regardless. Silence would be the one outcome
         worse than shipping it.
         """
-        monkeypatch.setattr(validate_module, "constraints_satisfied", lambda _it: 1.0)
+        monkeypatch.setattr(
+        validate_module, "constraints_satisfied", lambda _it, *_a, **_kw: 1.0
+    )
         monkeypatch.setattr(validate_module, "temporal_coherence", lambda _it: 0.5)
 
         def _blows_up(_stops):
@@ -547,6 +553,117 @@ class TestCategoryMismatchedSlotsStrictVsFamily:
         checks = _checks(result.violations)
         assert "category_compliance" not in checks
         assert "category_compliance_strict" not in checks
+
+
+# --- the check must accept what retrieval was allowed to offer ----------------
+
+
+class TestCategoryComplianceMatchesTheRetrievalFilter:
+    """The check reads BOTH columns, because the filter matched on both.
+
+    It used to read `primary_type` alone against a hand-written list of
+    eighteen Title Case values, while retrieval's family filter matched
+    `types[] && ... OR primary_type = ANY(...)`. 801 corpus rows across 121
+    primary types passed the filter and were then guaranteed to fail this
+    check -- and since `category_compliance` is in `DROP_ON_VIOLATION`, the
+    stop was not flagged, it was deleted.
+
+    Every case below is a real shape from the corpus, and every one of them
+    was a false violation before. Nothing in the 581-test suite failed when
+    the predicate was fixed, which is the tell that none of it covered this.
+    """
+
+    def test_a_cuisine_outside_the_hand_written_list_is_still_a_restaurant(self, db_ok):
+        # The live failure: "vegan dinner then a drink" dropped the dinner,
+        # with this exact row sitting in the candidate list.
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["restaurant"]),
+            stops=[
+                _stop(
+                    PID_A,
+                    0,
+                    primary_type="Vegan Restaurant",
+                    types=["restaurant", "vegan_restaurant", "food"],
+                )
+            ],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance" not in _checks(result.violations)
+
+    def test_a_cafe_satisfies_a_dessert_slot_because_the_filter_offered_it(self, db_ok):
+        # `_PRIMARY_TYPE_FAMILIES["dessert"]` lists Cafe and Coffee Shop in
+        # both columns, so retrieval offers them for a dessert slot on
+        # purpose. The old rule resolved "Cafe" to its CANONICAL family
+        # ("cafe" wins on lookup priority) and rejected it -- asking whether
+        # the place's one true family equals the request, rather than whether
+        # the place is in the family requested.
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["dessert"]),
+            stops=[_stop(PID_A, 0, primary_type="Cafe", types=["cafe", "coffee_shop"])],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance" not in _checks(result.violations)
+
+    def test_the_check_still_bites_on_a_genuine_mismatch(self, db_ok):
+        # The reason not to simply delete the check. A pizza place is in
+        # neither column of the dessert family.
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["dessert"]),
+            stops=[
+                _stop(
+                    PID_A,
+                    0,
+                    primary_type="Pizza Restaurant",
+                    types=["restaurant", "pizza_restaurant"],
+                )
+            ],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance" in _checks(result.violations)
+
+    def test_a_place_with_neither_column_populated_is_a_mismatch(self, db_ok):
+        # We cannot measure it and we cannot pass it -- unchanged from before.
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["restaurant"]),
+            stops=[_stop(PID_A, 0, primary_type=None, types=[])],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance" in _checks(result.violations)
+
+    def test_the_types_array_alone_is_enough_when_primary_type_is_unlisted(self, db_ok):
+        # How the 801 rows pass: the array carries the family even though the
+        # scalar column names a type nobody enumerated.
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["bar"]),
+            stops=[
+                _stop(PID_A, 0, primary_type="Bar & Grill", types=["bar", "restaurant"])
+            ],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance" not in _checks(result.violations)
+
+    def test_the_strict_check_is_unaffected_and_still_holds_the_cuisine_line(self, db_ok):
+        # Widening the family check must not widen the cuisine check with it,
+        # or "omakase" would accept any restaurant.
+        candidates = {0: [_candidate(PID_A)]}
+        it = Itinerary(
+            constraints=UserConstraints(requested_primary_types=["omakase"]),
+            stops=[
+                _stop(
+                    PID_A,
+                    0,
+                    primary_type="Pizza Restaurant",
+                    types=["restaurant", "pizza_restaurant"],
+                )
+            ],
+        )
+        result = validate(it, _spec(n=1), candidates)
+        assert "category_compliance_strict" in _checks(result.violations)
 
 
 # --- hallucinated_stops / candidate_place_ids as directly-imported functions --
