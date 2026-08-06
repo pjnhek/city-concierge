@@ -95,18 +95,67 @@ class EmbeddingConfig(BaseModel):
 
 
 class RetrievalConfig(BaseModel):
-    k: int = 5
+    # Candidates handed to the composer per slot. Phase 03 declared this and
+    # nothing read it; phase 04 gives it its intended meaning rather than
+    # adding a second per-slot count beside a dead one. 8 is the phase-04
+    # target: enough for the composer to have a real choice and for `repair`
+    # to have a substitute, small enough to keep the prompt compact.
+    k: int = 8
+    # Below this, the relaxation ladder fires for that slot.
+    min_candidates: int = 3
     embedding_table: str = "place_embeddings"
+
+
+class StageConfig(BaseModel):
+    """Per-stage overrides. Every field is optional; None means "inherit".
+
+    `04-pipeline-backend.md` specified `parse:`/`compose:` blocks holding a
+    full provider/model/temperature each. Phase 03 had already shipped those
+    three flat at the top level, wired through `load_model_config` with env
+    overrides and tests. Rather than run two config mechanisms, the stage
+    blocks became sparse overrides on top of the flat values: a file that
+    names no stage behaves exactly as it did in phase 03.
+    """
+
+    provider: str | None = None
+    model: str | None = None
+    temperature: float | None = None
+
+
+class ResolvedStage(BaseModel):
+    """A stage's effective settings after overrides are applied."""
+
+    provider: str
+    model: str
+    temperature: float
 
 
 class ModelConfig(BaseModel):
     """Resolved model configuration: `configs/model.yaml` with env on top."""
 
     provider: str = "openai"
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-5.4-mini"
     temperature: float = 0.0
+    parse: StageConfig = Field(default_factory=StageConfig)
+    compose: StageConfig = Field(default_factory=StageConfig)
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
+
+    def for_stage(self, stage: str) -> ResolvedStage:
+        """Effective provider/model/temperature for one pipeline stage.
+
+        Unknown stage names fall back to the flat defaults rather than
+        raising: a stage added later should degrade to the configured model,
+        not take the request down.
+        """
+        override: StageConfig = getattr(self, stage, None) or StageConfig()
+        return ResolvedStage(
+            provider=override.provider or self.provider,
+            model=override.model or self.model,
+            temperature=(
+                self.temperature if override.temperature is None else override.temperature
+            ),
+        )
 
 
 def load_model_config(
@@ -144,6 +193,8 @@ def load_model_config(
         config.retrieval.embedding_table = embedding_table
     if retriever_k := env.get("RETRIEVER_K"):
         config.retrieval.k = int(retriever_k)
+    if min_candidates := env.get("MIN_CANDIDATES"):
+        config.retrieval.min_candidates = int(min_candidates)
 
     return config
 

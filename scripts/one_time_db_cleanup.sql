@@ -15,8 +15,11 @@
 --   make stamp-head        # alembic stamp head
 --   uv run alembic current # expect a1f4c9d20e11 (head)
 --
--- NOT YET RUN: phase 02 is blocked on Oracle A1 capacity, so no database
--- exists to run this against. Verified only by reading. See PROGRESS.md.
+-- RUN AND VERIFIED 2026-08-05, against a local pgvector/pgvector:pg18 restore
+-- of the same phase-01 dump the Oracle box will get. Every statement succeeded
+-- and the schema it produces was diffed against a fresh `alembic upgrade head`
+-- until the two matched. It has still never run on the Oracle box, because
+-- phase 02 is blocked on A1 capacity. See PROGRESS.md.
 
 BEGIN;
 
@@ -38,6 +41,29 @@ ALTER INDEX IF EXISTS idx_place_embeddings_v2_vector RENAME TO idx_place_embeddi
 ALTER INDEX IF EXISTS place_embeddings_v2_pkey RENAME TO place_embeddings_pkey;
 ALTER TABLE place_embeddings
     RENAME CONSTRAINT place_embeddings_v2_place_id_fkey TO place_embeddings_place_id_fkey;
+
+-- Postgres 17+ records NOT NULL constraints in pg_constraint under a real
+-- name, and RENAME TO does not follow them either. A fresh `alembic upgrade
+-- head` gets the default `<table>_<column>_not_null` names; without these five
+-- renames the restored box keeps `place_embeddings_v2_*_not_null` forever, so
+-- the two paths diverge on exactly the constraint names this script's header
+-- promises converge. Found by diffing the two schemas for the first time
+-- (2026-08-05); see PROGRESS.md.
+ALTER TABLE place_embeddings
+    RENAME CONSTRAINT place_embeddings_v2_place_id_not_null
+                   TO place_embeddings_place_id_not_null;
+ALTER TABLE place_embeddings
+    RENAME CONSTRAINT place_embeddings_v2_embedding_not_null
+                   TO place_embeddings_embedding_not_null;
+ALTER TABLE place_embeddings
+    RENAME CONSTRAINT place_embeddings_v2_embedding_model_not_null
+                   TO place_embeddings_embedding_model_not_null;
+ALTER TABLE place_embeddings
+    RENAME CONSTRAINT place_embeddings_v2_embedding_text_not_null
+                   TO place_embeddings_embedding_text_not_null;
+ALTER TABLE place_embeddings
+    RENAME CONSTRAINT place_embeddings_v2_source_updated_at_not_null
+                   TO place_embeddings_source_updated_at_not_null;
 
 COMMENT ON TABLE place_embeddings IS
   'Cleaned embeddings: no URLs, no structured facts, with neighborhood and landmark names. v1 called this place_embeddings_v2.';
@@ -120,3 +146,25 @@ COMMIT;
 --     ORDER BY e.embedding <=> (SELECT embedding FROM place_embeddings LIMIT 1) LIMIT 5;
 --   SELECT to_regclass('city_chunks'), to_regclass('place_relations'),
 --          to_regclass('place_query_hits');                      -- expect three NULLs
+--
+--   -- No v1 name may survive on the promoted table. This is the check that
+--   -- caught the five NOT NULL constraints; it returns 0 rows when clean.
+--   SELECT conname FROM pg_constraint
+--    WHERE conrelid = 'place_embeddings'::regclass AND conname LIKE '%\_v2\_%';
+--   SELECT indexname FROM pg_indexes
+--    WHERE tablename = 'place_embeddings' AND indexname LIKE '%\_v2\_%';
+--
+-- KNOWN, BOUNDED DIVERGENCE (2026-08-05). This script does not recreate
+-- neighborhood_of / place_is_open / price_level_rank, so the restored database
+-- keeps v1's *inline comments* inside those function bodies while a fresh
+-- `alembic upgrade head` gets the rewritten ones. The executable source is
+-- identical -- deliberately not "fixed" by pasting 70 lines of PL/pgSQL into a
+-- second file, which would create exactly the two-copies-drift problem this
+-- header warns about. Re-verify with (expect matching md5s on both databases):
+--
+--   SELECT p.proname,
+--          md5(regexp_replace(regexp_replace(p.prosrc,'--[^\n]*','','g'),'\s+',' ','g'))
+--     FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+--    WHERE n.nspname = 'public'
+--      AND p.proname IN ('place_is_open','neighborhood_of','price_level_rank')
+--    ORDER BY 1;

@@ -7,9 +7,9 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 |---|---|---|---|
 | 00 Oracle signup + A1 capacity | ⏸ blocked: **Out of host capacity** | compartment/VCN/subnet/security-list/quotas all done; only the A1 launch is blocked. Retry with `scripts/oci_launch_retry.sh` | 2026-08-05 |
 | 01 Data rescue | ✅ done | dump verified, 2 locations. Source DB **1163 MB** (size the Oracle volume from this) | 2026-08-05 |
-| 02 Oracle box + DB + backups | ⏸ blocked: waiting on 00 (A1 capacity) | | |
-| 03 Repo scaffold | ▶ split-run merged (**PR #1**, `0ab32d5`): tasks 1, 2, 4, 6 done; **3 and 5 written but UNVERIFIED** | no DB exists, so the alembic stamp and the `/health` smoke test have never run. Closes out in 03b. See "Phase 03 deferred items" below | 2026-08-05 |
-| 04 Pipeline backend | ☐ not started | | |
+| 02 Oracle box + DB + backups | ⏸ blocked: waiting on 00 (A1 capacity) | the *box* is blocked; **Postgres is not** — a local `pgvector:pg18` restore now exists (see "Local database" below) | 2026-08-05 |
+| 03 Repo scaffold | ✅ done (**PR #1**, `0ab32d5`) + 03b closed out | all 6 tasks verified. 03b ran the cleanup SQL, `stamp head`, the e2e pair and `/health` against a real restored DB, and proved the two schema paths converge | 2026-08-05 |
+| 04 Pipeline backend | ▶ 9 of 10 tasks done + task 9 `[~]`, awaiting PR (`phase-04-pipeline`) | 570 tests green. Live smoke: **all 4 checks pass on every run; 2 of 3 targets met** (ttfb 0.24-0.31s ✅, max 3 LLM calls ✅, **p50 6.10-6.45s ❌ vs the 6s target**). The miss is provider drift, proved by re-running the pre-fix commit today: same code, 4.05-4.99s yesterday, 5.60-8.45s today. Three cross-AI review passes, 17 findings, 15 fixed + 2 rejected on evidence | 2026-08-06 |
 | 05 Evals | ☐ not started | | |
 | 06 Frontend | ☐ not started | | |
 | 07 Deploy + CI + Terraform | ☐ not started | | |
@@ -51,38 +51,112 @@ tail -f /tmp/a1-launch.log
 
 Note: a freshly uploaded API key takes ~1 minute to propagate before it authenticates.
 
-## Phase 03 deferred items (nothing here has touched a database)
+## Local database (the phase-02 workaround, 2026-08-05)
 
-Phase 03 ran split per the table at the top of `03-new-repo-scaffold.md`. Three artifacts
-exist, compile, and have been read-reviewed, but **none of them has been executed against
-Postgres**, because phase 02 is blocked. Do not read the green test suite as covering them.
+Phase 02 is blocked on Oracle A1 host capacity. That blocks the **box**, not Postgres. The
+real database now runs locally in Docker: same image, same phase-01 dump, same corpus, same
+commands the Oracle box will use. **This is not a mock.** Every DB-touching verification from
+here on runs against 5,855 real places with their real embeddings.
 
-| Artifact | State | What still has to happen |
+```bash
+docker run -d --name cc-pg -e POSTGRES_USER=cc -e POSTGRES_PASSWORD=localdev \
+  -e POSTGRES_DB=city_concierge -p 127.0.0.1:5435:5432 \
+  -v cc-pgdata:/var/lib/postgresql pgvector/pgvector:pg18
+docker exec -i cc-pg psql -U cc -d city_concierge -c 'CREATE EXTENSION IF NOT EXISTS vector;'
+docker exec -i cc-pg psql -U cc -d city_concierge -c 'CREATE EXTENSION IF NOT EXISTS "uuid-ossp";'
+docker cp ~/db_backups/city_concierge/city_concierge_2026-08-05.dump cc-pg:/tmp/cc.dump
+# pg_restore has no --exclude-table; filter place_relations out via the TOC list:
+docker exec cc-pg bash -c "pg_restore -l /tmp/cc.dump | grep -v place_relations > /tmp/toc.keep.list"
+docker exec cc-pg bash -c "pg_restore -U cc -d city_concierge --no-owner --no-privileges \
+  -L /tmp/toc.keep.list /tmp/cc.dump"
+```
+
+`DATABASE_URL=postgresql://cc:localdev@127.0.0.1:5435/city_concierge`
+
+Restored row counts match `source_row_counts_2026-08-05.txt` exactly: `places_raw` 5855,
+`place_embeddings` 5855, `place_documents` 5855, `place_query_hits` 102032, `user_query_log` 0
+(legitimately empty — never populated in v1; a zero is a correct restore). PG **18.4**, pgvector
+**0.8.6**, matching the source server.
+
+What is still genuinely deferred to the Oracle box: nightly backups to Object Storage, Caddy/TLS,
+the deploy path, and any latency number that depends on A1 hardware rather than this laptop.
+
+## Phase 03 deferred items — ✅ ALL CLOSED 2026-08-05 (03b)
+
+| Artifact | State | Evidence |
 |---|---|---|
-| `alembic/versions/..._a1f4c9d20e11_baseline_slimmed_schema.py` | written, never applied | `alembic upgrade head` on a fresh DB, or `stamp head` on the restored box |
-| `scripts/one_time_db_cleanup.sql` | written, never run | run it on the box, then its trailing sanity-check block |
-| `app/main.py:/health` + `tests/e2e/test_health.py` | written, test **skipped** | `DATABASE_URL=... uv run pytest tests/e2e` must turn 2 skips into 2 passes |
+| `alembic/versions/..._a1f4c9d20e11_baseline_slimmed_schema.py` | ✅ applied both ways | `upgrade head` into a fresh scratch DB **and** `stamp head` on the restored one; both report `a1f4c9d20e11 (head)` |
+| `scripts/one_time_db_cleanup.sql` | ✅ run clean, defect found and fixed | every statement succeeded; full sanity block holds |
+| `app/main.py:/health` + `tests/e2e/test_health.py` | ✅ 2 passed (was 2 skipped) | plus `curl /health` -> `{"status":"ok","db":"ok"}` |
 
-The e2e test is deliberately **not** mocked. A monkeypatched `get_conn` would have made this
-check green while proving nothing about the connection string, the pool, or the Postgres on
-the other end. It skips instead, loudly, and `pytest -v` names it as skipped.
+The e2e test is still deliberately **not** mocked — it skips loudly wherever no `DATABASE_URL`
+is set. It passes now because there is a real Postgres behind it.
 
-Non-DB verification that DID pass, in full (2026-08-05):
+Full verification (2026-08-05, all four commands, none skipped):
 
 ```
 uv run ruff check .        All checks passed!
 uv run mypy app/           Success: no issues found in 15 source files
-uv run pytest tests/       248 passed, 2 skipped
+uv run pytest tests/       248 passed, 2 passed (e2e, was skipped)
 grep -rE "langchain|langgraph|mlflow" app/ scripts/ pyproject.toml    (no matches)
+uvicorn + curl /health     {"status":"ok","db":"ok"}   HTTP 200
 ```
-
-The fourth verification command (`uvicorn` + `curl /health`) was **not run**. The 03b
-checklist at the bottom of the phase file is the exact list of what closes this out.
 
 ## Decisions log
 
 Record any deviation from the plan files here (what changed, why), so later sessions
 don't re-litigate. Keep it to one line per decision.
+
+- 2026-08-06 (phase 04): **THIRD cross-AI review**, scoped to the 3-commit delta the first two
+  rounds never saw — which was entirely code written to *fix* those rounds, where both previous
+  passes found every one of their bugs. Four findings: **three fixed, one rejected.**
+  (a) `closed_at_arrival` and `temporal_coherence` keyed their SQL results by `place_id`, so a
+  venue picked for two slots collapsed to one verdict — an open 19:00 stop inheriting the 22:00
+  "closed" and being DROPPED, or a shut one inheriting "open" and shipping. Reproduced against
+  the corpus (two rows in, one key out), fixed with `WITH ORDINALITY`, and the two functions are
+  now one `_openness_at_arrival` so they cannot drift. (b) A confirmed closure that could not be
+  attributed to a stop fell back to a `slot=None` violation, which neither `repair` nor the drop
+  rule can act on — a known-closed venue shipped in silence. It still ships (there is nothing to
+  repair), but now carries a caveat, which is the fail-open-but-loudly rule the DB-backed pair
+  follows everywhere else. (c) Ranking retry attempts by violation COUNT made "you gave me one of
+  the two stops" equal to "$5 over budget", so a retry that fixed the missing stop tied and lost
+  the tie-break — throwing away the model call `RETRY_WORTH_IT` had just been widened to spend.
+  Costly violations rank first now.
+  **Rejected:** finding (d), that `detect_dietary`'s negation guard mis-handles "I do not want
+  vegan or vegetarian restaurants". Traced against the code: the word before `vegan` is "want",
+  not a negation, so BOTH terms are returned — the reported behaviour ("ignores vegan, records
+  vegetarian") does not occur. The general point, that only the immediately preceding word is
+  examined, is true and DELIBERATE: widening the window trades a false positive (an over-narrow
+  search, which the caveats surface) for a false negative (a dietary filter that silently never
+  binds), and that is the wrong trade for the one constraint the ladder may never relax.
+  **Worth keeping: nothing had ever exercised the per-slot attribution.** Review 2's headline fix
+  was verified by hand against the corpus and never pinned by a test; the test that looked like it
+  covered it asserted only that the check *name* appeared, which the unattributable fallback
+  satisfies too. Both defects above lived in that blind spot.
+
+- 2026-08-06 (phase 04): **Two more defects found by triaging the review rather than by the
+  review.** (a) The round-2 fix for "non-vegetarian" scanned only the FIRST occurrence of a term,
+  so "not vegan but my partner is vegan" dropped the constraint entirely — a false negative
+  introduced by the fix for the opposite false positive, and the third round running of a fix
+  breaking something. A term now counts if it appears un-negated anywhere. (b) A slot with no stop
+  was explained by the ladder and by the drop rule, but not by the composer: it can omit a slot,
+  or name a `place_id` it was never offered, which `hydrate` drops *before validation sees it*.
+  Either way the itinerary shipped short with no caveat while the narrative went on describing a
+  venue that is not there — the same "worse lie" the drop rule exists to prevent, through a
+  different door. Both doors now get the drop rule's answer: name what is missing, rewrite the
+  prose, flag `narrative_superseded` so the client replaces what it rendered. (Product call, put
+  to the user before implementing; the user chose fix-now over defer-to-phase-05.)
+
+- 2026-08-06 (phase 04): **The p50 < 6s target is currently MISSED and is being shipped that
+  way, honestly labelled, rather than relaxed** (user's call). Shipping commit measures p50
+  6.10-6.45s over three runs; all four behavioural checks pass on every run and the other two
+  targets are met. It is not the phase-04 code: re-running the **pre-fix** commit today gave
+  5.60-8.45s against the 4.05-4.99s the identical code recorded yesterday, interleaved A/B pairs
+  put the post-fix code ahead of the pre-fix code twice, and the per-query LLM call count is
+  identical (2, 3, 2, 3) across every run. ~93% of a request is provider latency on two calls
+  that cannot be parallelised, so there is no lever here worth pulling. Accepted because the
+  first SSE frame still lands in ~0.25s: the frontend can stream, and caching is available
+  later. Both are phase 06/07 work. `scripts/smoke_chat.py` still exits 1 on this and should.
 
 - 2026-08-05 (phase 04/05 spec): Added a **constraint relaxation ladder** to `retrieve.py`
   (`04-pipeline-backend.md`, new section + task 2b) and matching evals (`05-evals.md` 3b).
@@ -93,6 +167,194 @@ don't re-litigate. Keep it to one line per decision.
   hours, business status, and dietary constraints are NEVER relaxed; every relaxation must
   surface in the response caveats. Gated by `relaxation_reported = 1.0` (no silent
   relaxation) and `relaxation_restraint >= 0.9` (the ladder must not mask weak retrieval).
+
+- 2026-08-05 (phase 04): **The live smoke test found four bugs that every faked-model test
+  passed straight through**, which is the argument for having it. (a) "under $15 a head" came
+  back as `price_max=15` on a 0-4 scale and crashed the request with a 500 — OpenAI's
+  structured outputs ignore `minimum`/`maximum`, so the prompt is guidance, never a guarantee.
+  Out-of-range values are now read as the dollars they plainly are, NOT clamped, since clamping
+  15 to 4 turns "cheap" into "very expensive". (b) gpt-4o-mini did not label "vegan" as
+  dietary, so no filter bound and a vegan dessert request returned a pizza and shawarma shop;
+  `parse.detect_dietary` now scans the message server-side. (c) **The injected `now` was
+  rendered in UTC**, so at 19:58 on a Wednesday the prompt said "Right now it is Thursday
+  02:58 in San Francisco" — wrong hour and wrong day, in the exact input the whole `TimeHint`
+  design exists to stop the model guessing at, and it drives the opening-hours filter. Caught
+  by reading a narrative that said "around 02:58" for an evening request. (d) The smoke harness
+  itself measured TTFB through httpx's in-process transport, which buffers, so it reported 9s
+  for a pipeline that delivers its first frame in 0.24s. A latency harness that cannot measure
+  latency invites you to relax the target it exists to check.
+
+- 2026-08-05 (phase 04): **A stop that still fails validation after repair AND the bounded
+  retry is now dropped, not shipped** (product decision, user's call). Category and
+  opening-hours failures mean "this is the wrong place" and "it is shut" — recommending a pizza
+  shop for a vegan dessert request is worse than saying nothing. Budget and rating misses are
+  genuine compromises and still ship with a caveat; pinned slots are exempt and caveated
+  instead, since the user asked to keep them. Dropping then exposed a worse bug than it fixed:
+  the narrative had been written while those stops were still in the itinerary, so the live run
+  returned zero stops alongside prose recommending Nobhill Pizza & Shawarma. It is rewritten
+  deterministically on a drop rather than regenerated, because a fourth model call would break
+  the budget and the facts are already known.
+
+- 2026-08-05 (phase 04): **`serves_vegetarian` does not mean vegan.** It binds the filter
+  (which narrows correctly) but no longer counts as enforceable, so vegan earns a caveat rather
+  than an implied guarantee — a vegetarian bakery uses butter and eggs, and that column is
+  exactly why the corpus offered a pizza shop for "vegan dessert". Only `vegetarian` is
+  claimed as enforceable. halal, kosher and gluten-free have no column at all.
+
+- 2026-08-05 (phase 04): **SECOND cross-AI review**, scoped to the ~475-line delta the first
+  pass never saw (the drop rule, the deterministic narrative rewrite, the retry gate, the
+  timezone fix, the model swap). Five findings, all real, all fixed. The serious one:
+  `temporal_coherence` was emitted as ONE itinerary-wide violation with `slot=None`, and both
+  `repair` and the drop rule skip slotless violations -- so a closed venue could never be
+  substituted and never be dropped, which is most of what those two exist for. The drop rule
+  was half-broken from the moment it shipped. Violations are now attributed per stop via
+  `closed_at_arrival`, verified against a real closed venue in the corpus. Also: the narrowed
+  retry gate silently shipped short itineraries (`stop_count_satisfied` is unrepairable but
+  very much retryable, so it joins `RETRY_WORTH_IT`); `detect_dietary` read "non-vegetarian" as
+  a requirement FOR vegetarian; and the smoke harness leaked its uvicorn on the failure path,
+  so the next run would have benchmarked the stale server while reporting it as current.
+  It independently found the stale-arrival-chain bug after a drop, which I had found and fixed
+  an hour earlier -- the one case where the two passes agreed.
+
+  **Worth keeping: a second review of the delta was worth as much as the first.** Every one of
+  those five is in code written to FIX the first review, which is exactly where confidence is
+  highest and attention lowest.
+
+- 2026-08-05 (phase 04): **Cross-AI review** (codex, bugs-only, against the phase-04 diff)
+  returned 8 findings. Six confirmed and fixed, one already fixed before it landed, one
+  rejected on evidence. The most serious was real and in the safety path: `relax.soften`
+  compared whitespace tokens, so dietary `"gluten-free"` against query `"gluten free bakery"`
+  protected NOTHING and softened to `"bakery"` — silently relaxing the one constraint the
+  ladder may never touch. Three of four punctuation variants were affected. The existing tests
+  missed it because every case happened to tokenise identically on both sides. Also fixed:
+  validation ran before `retime` so a re-timed stop could be shipped past closing (now a
+  post-routing re-check, as a caveat); `retime` dropped the dwell time of un-geocoded stops;
+  a pinned slot bypassing the hours filter was scheduling a closed restaurant silently; and a
+  DST-gap wall time resolved to a nonexistent local datetime. **Rejected:** `_partial_narrative`
+  matching a `"narrative"` substring inside a stop rationale — not reproducible, because quotes
+  inside a JSON string are escaped, so the bare marker never appears. Verified by construction
+  rather than by argument.
+
+- 2026-08-05 (phase 04): **Three bugs found by RUNNING the pipeline, none findable by unit
+  test.** (a) pgvector's HNSW scan takes its `ef_search` nearest vectors and applies the WHERE
+  clause afterwards, so a selective filter returned zero rows while matching rows existed
+  ("cafes open at 03:00" is 2 of 5,855). That lands on the relaxation ladder, whose entire job
+  is tightly-filtered slots: every rung came back empty and the slot was reported as an honest
+  "could not find anything" while the data was there. Fixed with pgvector 0.8 iterative index
+  scans (`hnsw.iterative_scan = strict_order`, `max_scan_tuples = 20000`), pinned by a unit
+  test and a corpus test. (b) Composed stops had no `arrival_time`, because the model is not
+  asked for times; `temporal_coherence` silently passes a stop with no arrival time, so the
+  opening-hours check would have verified nothing. `geo.seed_arrival_times` now lays down
+  haversine estimates before validation. (c) `repair` substituted candidates guaranteed to
+  fail: retrieval's category filter matches the `types[]` array (deliberately broad) while
+  `category_matches` reads `primary_type`, so a bar slot's list holds a "Californian
+  Restaurant". It now prefers a candidate that will not immediately violate.
+
+- 2026-08-05 (phase 04): **A requested category resolved differently in retrieval and in
+  validation**, so a correct bar in a slot categorised `"bar"` was a `category_compliance`
+  violation on EVERY request, dispatching `repair` after a mismatch that never happened.
+  `SlotSpec.category` allows three spellings and `parse` emits the bare family name; retrieval
+  had a private lookup for that, validation went through `family_of`, which only knows the
+  Title Case values from the `primary_type` column. Single-sourced as
+  `filters.family_for_request`. An uninterpretable category (e.g. "ramen", which names no
+  family) now ABSTAINS rather than reporting a violation `repair` could never clear. Surfaced
+  by a cross-AI test-writing pass that reported it as a harmless asymmetry; it was live.
+
+- 2026-08-05 (phase 04): **The phase file's retrieval spec contradicted itself** and was
+  resolved toward concurrency. It says slot n anchors on "slot n-1's top candidate" AND that
+  all slots run concurrently; chaining n on n-1 serialises the fan-out. Slots 1..n now anchor
+  on **slot 0**, which keeps one wave and also keeps the itinerary compact rather than letting
+  it drift across the city one hop at a time. Slots n>0 use `semantic_search` with a radius
+  filter rather than `nearby()`: `nearby` orders by distance alone, so "dessert near dinner"
+  returns the closest dessert place rather than the best one within walking distance.
+  `nearby()` stays exported and tested for `repair`-style nearest-first callers.
+
+- 2026-08-05 (phase 04): **Validation failure modes split** (product call, user decision). The
+  seven pure checks FAIL CLOSED; the two DB-backed ones (`temporal_coherence`,
+  `constraints_satisfied`) FAIL OPEN with a user-visible caveat. Phase 04's redefinition of
+  hallucinated-IDs as "not in the candidate lists" makes the load-bearing check pure, so
+  failing closed on it costs nothing. `validate()` returns a `ValidationResult{violations,
+  caveats, unverified_checks}` rather than the spec's `list[Violation]`, because a caveat must
+  NOT drive repair: there is nothing to repair about a database being unreachable, and letting
+  one trigger the bounded compose retry spends an LLM call to re-learn that Postgres is down.
+  It also takes a 4th arg `unfilled_slots`, so a slot the ladder honestly dropped is not
+  counted a second time as a stop-count violation.
+
+- 2026-08-05 (phase 04): **The ladder's pure decision logic lives in `app/pipeline/relax.py`**,
+  not inside `retrieve.py` as the phase file said. Separating "what to try next" from "go get
+  it" is what lets the never-relax rules be tested without a corpus, which matters because
+  those are safety properties: a test that depends on corpus contents is how a safety rule
+  quietly stops being tested. Opening hours, business status and dietary requirements are not
+  expressible as rungs at all -- they live in the base filters every rung shares -- so no code
+  path can relax one. Verified by mutation: dropping dietary protection, bumping price two
+  levels, and applying a relaxation without reporting it each turn the suite red.
+
+- 2026-08-05 (phase 04): **`UserConstraints.must_be_open` is deliberately not honoured.**
+  Retrieval always filters on opening hours at the slot's estimated arrival, because the plan
+  puts openness in the never-relaxed set and "a closed restaurant is not a weaker match, it is
+  a bad recommendation" should not be switchable off by accident. That is also what makes
+  `Candidate.open_at_target` true by construction.
+
+- 2026-08-05 (phase 04): **Dietary requirements are only partly enforceable, and the response
+  says so.** `serves_vegetarian` is the one dietary column in the schema, so vegan/vegetarian
+  bind a real filter; halal, kosher and gluten-free have no column and can only ride the query
+  text into the vector search. `retrieve.unenforceable_dietary` surfaces those as a caveat
+  rather than letting the answer imply a guarantee the data cannot support.
+
+- 2026-08-05 (phase 04): **`retrieval.k` was dead config in phase 03** -- declared, wired
+  through env, read by nothing. Phase 04 gave it its intended meaning (candidates per slot,
+  default 8) rather than adding a second knob beside a dead one. `MIN_CANDIDATES` is new and
+  documented in `.env.example`.
+
+- 2026-08-05 (phase 04): **`retime` diverges from v1 on missing coordinates.** v1's node was
+  all-or-nothing: unless every stop had lat/lng it kept every haversine estimate. v2 routes
+  the geocoded run and leaves the rest untouched, because one place missing coordinates is a
+  hydration gap, not a routing failure, and should not discard real routing for every other
+  stop.
+
+- 2026-08-05 (phase 04, task 1): **models.py collision resolved by splitting composer output
+  from pipeline state**, not by picking one of the two `Stop` shapes. The phase-04 spec's
+  `Stop{slot, place_id, arrival_time, rationale}` is really the *composer's output schema*, so
+  it lands as `ComposedStop{slot, place_id, rationale}` (+ `ComposedItinerary`), and phase 03's
+  14-field `Stop` stays as the hydrated pipeline type. Rationale: the composer must not be asked
+  for lat/lng/rating/booking_url, which the server already holds authoritatively — inviting the
+  model to emit them is the same class of mistake as letting it invent a place_id.
+  `Stop` gains `slot: int` (**required**, same argument as `source`: `repair` substitutes from
+  ITS slot's candidate list, and a dropped slot makes position != slot). `Itinerary` gains
+  `narrative`. The `Itinerary.model_fields` guard was widened to exactly
+  `{constraints, stops, narrative}` deliberately, with a comment that it may only ever widen for
+  another *output* field, never for a counter, message list, revision hint or step budget.
+  `PlanSpec` **holds** a `UserConstraints` instead of restating neighborhood / num_stops /
+  walking budget, and walking budget stays in **meters**, not the spec's minutes, so there is
+  one unit in the system and one source of truth for the fields validate.py reads.
+
+- 2026-08-05 (phase 03b): **Postgres was un-blocked from the Oracle box.** Phase 02 blocks the
+  A1 *instance*; it never blocked Postgres itself. The database now runs locally in Docker from
+  the same image and the same phase-01 dump (see "Local database" above). This is not a
+  workaround-by-mocking: it is the same Postgres 18.4 + pgvector 0.8.6 with all 5,855 places and
+  their real embeddings, so retrieval quality in phase 04 is measured against the real corpus.
+  The Oracle box remains required for deploy, TLS and backups, not for correctness work.
+
+- 2026-08-05 (phase 03b): **Two commands the plan documented do not work as written**, both
+  found by running them rather than reading them. (a) The PG18 Docker image refuses a volume
+  mounted at `/var/lib/postgresql/data` and exits 1 — PG18 stores data in a major-version
+  subdirectory, so the mount must be `/var/lib/postgresql`. Phase 02's compose file must use the
+  new path or the box will not start. (b) `pg_restore` has **no** `--exclude-table` flag; only
+  `pg_dump` does. Excluding `place_relations` needs a TOC list (`pg_restore -l` -> `grep -v` ->
+  `pg_restore -L`), which is also more auditable — it showed all 8 excluded entries up front.
+
+- 2026-08-05 (phase 03b): **The two schema paths did not converge, and now do.** Nobody had
+  ever diffed `alembic upgrade head` on a fresh DB against `one_time_db_cleanup.sql` on the
+  restored one. They differed: Postgres 17+ records `NOT NULL` constraints in `pg_constraint`
+  under real names, and `ALTER TABLE ... RENAME TO` does not follow them, so five constraints
+  stayed `place_embeddings_v2_*_not_null` on the restored path. Exactly the divergence the
+  cleanup script's own header warned about, and invisible to the read-review and to the codex
+  review that both checked this file. Fixed with five `RENAME CONSTRAINT` statements, re-run
+  from a clean restore, and the schema diff is now empty. Residual, deliberate: v1's inline
+  *comments* inside `place_is_open` survive on the restored path, because the alternative is a
+  second copy of 70 lines of PL/pgSQL. Executable source is md5-identical; the trailing sanity
+  block carries the query that proves it. **Lesson worth keeping: "two experts read it and
+  agreed" did not catch a defect that one `diff` did.**
 
 - 2026-07-15: Plan authored from the v1 codebase review (3 explorer reports). DB target: Neon.
 - 2026-08-05: Infra retargeted from Neon + Render + Vercel to a single Oracle Cloud Always

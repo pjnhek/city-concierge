@@ -103,7 +103,19 @@ class TestBuildDatabaseUrl:
 
 
 class TestSettings:
-    def test_require_database_url_raises_when_unconfigured(self):
+    def test_require_database_url_raises_when_unconfigured(self, monkeypatch):
+        # `_env_file=None` skips the .env FILE but pydantic-settings still
+        # reads the ambient environment, so this test used to pass only on a
+        # machine with no DATABASE_URL exported. Since phase 03b there is a
+        # local database and exporting DATABASE_URL is the normal state, which
+        # turned a unit test into a coin flip. Clear the vars explicitly.
+        for var in (
+            "DATABASE_URL",
+            "POSTGRES_USER",
+            "POSTGRES_PASSWORD",
+            "POSTGRES_DB",
+        ):
+            monkeypatch.delenv(var, raising=False)
         settings = Settings(_env_file=None)
         with pytest.raises(RuntimeError, match="No database configured"):
             settings.require_database_url()

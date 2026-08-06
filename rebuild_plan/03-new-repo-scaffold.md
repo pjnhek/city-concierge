@@ -104,18 +104,22 @@ Keep that cleanup script in `scripts/one_time_db_cleanup.sql` for auditability.
 - [x] **2.** Port `config.py` + `db.py` (strip MLflow/Cloud-SQL fields; `DATABASE_URL` only,
   plus optional `POSTGRES_*` fallback if trivial). Unit test: `resolve_database_url`
   precedence. Commit.
-- [~] **3.** Write the baseline alembic migration for the slimmed schema; write
+- [x] **3.** Write the baseline alembic migration for the slimmed schema; write
   `scripts/one_time_db_cleanup.sql`; run cleanup + `alembic stamp head` against the box;
   verify with `alembic current` and the phase-02 sanity SQL (adjusted for renamed table). Commit.
-  **Written, NOT run.** Migration `a1f4c9d20e11` + `scripts/one_time_db_cleanup.sql` exist and
-  have been read-reviewed; neither has touched a database. Finish in 03b.
+  **Run and verified 2026-08-05** against a local `pgvector/pgvector:pg18` restore of the same
+  phase-01 dump (the Oracle box is still blocked; the database is real, not a mock). Cleanup ran
+  clean, `alembic current` reports `a1f4c9d20e11 (head)`, all sanity checks hold. Running it
+  found one defect: five `NOT NULL` constraints kept their `place_embeddings_v2_*` names, so the
+  two schema paths did not converge. Fixed in the same script.
 - [x] **4.** Port modules per the tree, one commit per module, with their most valuable v1
   unit tests rewritten to the new import paths (target: the *behavioral* tests for
   filters/checks, not the mock-heavy graph tests). Dispatch Sonnet subagents for the bulk
   port; orchestrator reviews each diff for leftover langchain/mlflow imports.
-- [~] **5.** `app/main.py` with `/health` hitting `SELECT 1` on the box. e2e smoke test. Commit.
-  **Written, smoke test never run green.** `tests/e2e/test_health.py` skips without
-  `DATABASE_URL`; it is deliberately unmocked, so it proves nothing until the box exists.
+- [x] **5.** `app/main.py` with `/health` hitting `SELECT 1` on the box. e2e smoke test. Commit.
+  **Verified 2026-08-05.** `DATABASE_URL=... uv run pytest tests/e2e -v` -> `2 passed` (was 2
+  skipped), and `uvicorn` + `curl -s localhost:8001/health` -> `{"status":"ok","db":"ok"}` (HTTP
+  200). Still unmocked; it skips loudly wherever no database is configured.
 - [x] **6.** Update `PROGRESS.md`, push, open PR #1 (scoped to what landed).
 
 ## Verification
@@ -130,21 +134,41 @@ curl -s localhost:8001/health            # {"status":"ok","db":"ok"}
 
 **Exit criteria:** all four pass; PR open.
 
-**Split-run status (2026-08-05):** the first three commands pass — ruff clean, mypy clean on
-15 source files, `240 passed, 2 skipped` (the 2 skips are the `/health` e2e pair), grep returns
-no matches. The fourth was **not run**: it needs the Oracle Postgres, which phase 02 has not
-provisioned. Do not treat this phase as fully verified until 03b runs command four plus task
-3's `alembic current`.
+**Split-run status (2026-08-05):** the first three commands passed — ruff clean, mypy clean on
+15 source files, `248 passed, 2 skipped` (the 2 skips were the `/health` e2e pair), grep returns
+no matches. The fourth needed a live Postgres and was deferred to 03b.
 
-## 03b — the deferred half (run once phase 02 is green)
+## 03b — the deferred half ✅ DONE 2026-08-05
 
-1. `psql ... < scripts/one_time_db_cleanup.sql` on the box, then work through the sanity
-   checks in its trailing comment block.
-2. `make stamp-head` with `DATABASE_URL` pointed at the box, then `uv run alembic current`
-   (expect `a1f4c9d20e11 (head)`).
-3. `DATABASE_URL=... uv run pytest tests/e2e -v` — the two skips must turn into passes.
-4. `uv run uvicorn app.main:app --port 8001 &` + `curl -s localhost:8001/health`.
-5. Flip tasks 3 and 5 above to `[x]` and update `PROGRESS.md`.
+Ran against a **local Postgres**, not the Oracle box: phase 02 is still blocked on A1 capacity,
+but that blocks the *box*, not Postgres. Same image (`pgvector/pgvector:pg18`), same phase-01
+dump, same commands. This is a real database with the real 5,855-place corpus — nothing here is
+mocked or stubbed.
+
+```bash
+docker run -d --name cc-pg -e POSTGRES_USER=cc -e POSTGRES_PASSWORD=localdev \
+  -e POSTGRES_DB=city_concierge -p 127.0.0.1:5435:5432 \
+  -v cc-pgdata:/var/lib/postgresql pgvector/pgvector:pg18
+```
+
+1. ✅ `one_time_db_cleanup.sql` ran clean; every sanity check in its trailing block holds
+   (5855 / 5855 / 5855 / 0; `price_level_rank` = 2; the three dropped tables are NULL).
+2. ✅ `make stamp-head` then `uv run alembic current` -> `a1f4c9d20e11 (head)`.
+3. ✅ `DATABASE_URL=... uv run pytest tests/e2e -v` -> **2 passed** (was 2 skipped).
+4. ✅ `uvicorn` + `curl -s localhost:8001/health` -> `{"status":"ok","db":"ok"}`, HTTP 200.
+5. ✅ Tasks 3 and 5 flipped above; `PROGRESS.md` updated.
+6. ✅ **Convergence proof (never previously attempted).** Fresh `alembic upgrade head` into a
+   scratch database, then `pg_dump --schema-only` diffed against the cleaned restored one. They
+   did **not** converge; see the decisions log. Fixed, re-run from a clean restore, and the
+   diff is now empty apart from comment text inside `place_is_open` (executable source is
+   md5-identical — the check is in the cleanup script's trailing block).
+
+Two corrections to the commands this phase and phase 02 documented, both found by running them:
+
+- The PG18 image **rejects** a volume mounted at `/var/lib/postgresql/data` and exits 1. Mount
+  `/var/lib/postgresql` instead. Phase 02's `docker-compose` must use the new path.
+- `pg_restore` has **no** `--exclude-table` flag (only `pg_dump` does). Exclude `place_relations`
+  with a TOC list: `pg_restore -l` -> `grep -v place_relations` -> `pg_restore -L`.
 
 ## Starter prompt
 

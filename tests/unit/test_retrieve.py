@@ -87,6 +87,10 @@ class FakeCursor:
         self.rows = rows
         self.executed_sql: str = ""
         self.executed_params: list = []
+        # Vector queries issue `SET LOCAL` statements before the query itself,
+        # so the full sequence is kept for tests that care about them while
+        # `executed_sql` stays the last real statement for everyone else.
+        self.statements: list[tuple[str, list]] = []
 
     def __enter__(self) -> FakeCursor:
         return self
@@ -94,9 +98,10 @@ class FakeCursor:
     def __exit__(self, *exc: Any) -> bool:
         return False
 
-    def execute(self, sql: str, params: list) -> None:
+    def execute(self, sql: str, params: list | None = None) -> None:
+        self.statements.append((sql, list(params or [])))
         self.executed_sql = sql
-        self.executed_params = list(params)
+        self.executed_params = list(params or [])
 
     def fetchall(self) -> list[dict]:
         return self.rows
@@ -393,3 +398,40 @@ def test_get_details_many_omits_missing_ids_silently(patch_get_conn) -> None:
     out = get_details_many(["ChIJtest_p1_aaaaaaaa", "ChIJtest_p2_aaaaaaaa"])
     assert "ChIJtest_p1_aaaaaaaa" in out
     assert "ChIJtest_p2_aaaaaaaa" not in out
+
+
+# --- filtered-vector recall settings ---------------------------------------
+
+
+def test_semantic_search_enables_iterative_index_scan(patch_get_conn, monkeypatch) -> None:
+    """A vector query must configure HNSW to keep scanning past the filter.
+
+    Without this an HNSW scan finds the ef_search nearest vectors first and
+    applies the WHERE clause afterwards, so a selective filter returns zero
+    rows while matching rows exist. It is a SILENT failure -- the caller sees
+    a legitimate-looking empty result -- and it lands hardest on the
+    relaxation ladder, whose entire job is tightly-filtered slots.
+
+    tests/e2e/test_retrieval_corpus.py proves the recall against real data;
+    this pins the setting so the fix cannot be dropped without a red test on
+    a machine with no database.
+    """
+    cursor = patch_get_conn([])
+    monkeypatch.setattr(retrieve, "build_embedding", lambda *a, **kw: [0.1, 0.2, 0.3])
+
+    semantic_search("tacos", filters=SearchFilters(), k=5)
+
+    settings = [sql for sql, _ in cursor.statements if sql.startswith("SET LOCAL")]
+    assert any("hnsw.iterative_scan" in s for s in settings)
+    assert any("hnsw.max_scan_tuples" in s for s in settings)
+    # SET LOCAL is transaction-scoped, so it cannot leak to the next borrower
+    # of the same pooled connection.
+    assert all(s.startswith("SET LOCAL") for s in settings)
+
+
+def test_non_vector_queries_do_not_pay_for_scan_settings(patch_get_conn) -> None:
+    # get_details is a primary-key lookup; there is no index to tune and no
+    # reason to spend two extra round-trips on it.
+    cursor = patch_get_conn([])
+    get_details("ChIJIQBpAG2ahYAR_6128GcTUEo")
+    assert not [sql for sql, _ in cursor.statements if sql.startswith("SET LOCAL")]

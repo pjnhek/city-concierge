@@ -158,6 +158,7 @@ Events, in order:
 event: phase      data: {"phase": "parsing" | "retrieving" | "composing" | "validating" | "routing"}
 event: candidates data: {"slot": 0, "places": [{place_id, name, lat, lng}, ...]}   # as each slot resolves; map can render immediately
 event: delta      data: {"text": "..."}                                            # composer narrative tokens
+event: narrative_replaced data: {"text": "..."}                          # the streamed prose is superseded; replace it
 event: itinerary  data: {Itinerary JSON + per-stop display fields + booking urls}
 event: done       data: {"conversation_state": "...", "caveats": [...]}
 event: error      data: {"detail": "..."}                                          # terminal
@@ -172,6 +173,9 @@ Also keep a non-streaming `POST /chat/sync` returning the final JSON (for tests/
 parse:   {provider: openai, model: gpt-4o-mini, temperature: 1.0}
 compose: {provider: openai, model: gpt-4o-mini, temperature: 1.0}
 ```
+**Superseded — the checked-in default is `gpt-5.4-mini`**, chosen by benchmark (see "The
+model was chosen by measurement" below). `gpt-4o-mini` misses p50 and `gpt-4.1-nano` fails
+the refinement turn. Do not "correct" `configs/model.yaml` back to match this snippet.
 Env overrides: `LLM_PROVIDER`, `LLM_MODEL` apply to both stages. One tiny factory
 (`app/llm.py`, <60 loc): returns an `AsyncOpenAI` client + model name; provider `openai`
 only in this phase — the interface (messages in, parsed pydantic out) is what keeps other
@@ -179,11 +183,11 @@ providers pluggable later. **No per-provider adapter framework. YAGNI.**
 
 ## Task order (each = branch-internal commits, TDD)
 
-- [ ] **1.** `models.py` + serialization round-trip tests.
-- [ ] **2.** `retrieve.py` (pure-SQL parts first, embed batching second) — test against the Oracle DB
+- [x] **1.** `models.py` + serialization round-trip tests.
+- [x] **2.** `retrieve.py` (pure-SQL parts first, embed batching second) — test against the Oracle DB
   with recorded fixtures for the embedding call. This de-risks the phase: retrieval quality
   is the product.
-- [ ] **2b.** Relaxation ladder in `retrieve.py`, returning `RetrievalResult`. TDD it with
+- [x] **2b.** Relaxation ladder in `retrieve.py`, returning `RetrievalResult`. TDD it with
   deliberately unsatisfiable specs against the real corpus. Tests must cover, at minimum:
   a clean retrieval emits **zero** relaxations; each ladder step fires in isolation and in
   order; `price` never relaxes more than one level; `open_at_target`, `business_status`, and
@@ -191,22 +195,92 @@ providers pluggable later. **No per-provider adapter framework. YAGNI.**
   honest failure rather than an empty itinerary; every applied relaxation reaches the `done`
   event's `caveats`. Assert on the emitted `Relaxation` list, not just the candidate counts —
   a relaxation that works but isn't reported is the bug this whole section exists to prevent.
-- [ ] **3.** `parse.py` with schema-forced output; tests use a stubbed client (respx or a
+- [x] **3.** `parse.py` with schema-forced output; tests use a stubbed client (respx or a
   fake) + 5 recorded real transcripts committed as fixtures.
-- [ ] **4.** `validate.py` port + table-driven tests (steal v1's check test cases).
-- [ ] **5.** `repair.py` substitution + tests (violating stop → next viable; unrepairable →
+- [x] **4.** `validate.py` port + table-driven tests (steal v1's check test cases).
+- [x] **5.** `repair.py` substitution + tests (violating stop → next viable; unrepairable →
   caveat).
-- [ ] **6.** `compose.py` incl. streaming callback; fake-client tests assert
+- [x] **6.** `compose.py` incl. streaming callback; fake-client tests assert
   candidates-only selection is *validated*, not assumed.
-- [ ] **7.** `retime.py` port + recorded-response test.
-- [ ] **8.** `main.py` SSE orchestration + `/chat/sync`; e2e test with all LLM calls faked
+- [x] **7.** `retime.py` port + recorded-response test.
+- [x] **8.** `main.py` SSE orchestration + `/chat/sync`; e2e test with all LLM calls faked
   asserting the full event sequence.
-- [ ] **9.** Live smoke (real keys, **4** queries: one ordinary, one refinement turn, one
+- [~] **9.** Live smoke (real keys, **4** queries: one ordinary, one refinement turn, one
   deliberately over-constrained that must trigger the ladder, one impossible that must fail
   honestly): record latency + LLM-call count. Target: **≤3 LLM calls, p50 < 6s end-to-end,
   first SSE event < 1s.** The over-constrained query must return a usable itinerary *with*
   caveats naming what was relaxed; the impossible one must return no itinerary and say why.
-- [ ] **10.** `user_query_log` insert as a background task (port v1 behavior). PR.
+  **`[~]` because the p50 target is currently missed** — all four behavioural checks pass on
+  every run, but p50 sits at 6.10-6.45s. Measured, not waived; see below.
+- [x] **10.** `user_query_log` insert as a background task (port v1 behavior). PR.
+
+## Live smoke results (2026-08-05, real keys, real corpus, real model)
+
+`uv run python scripts/smoke_chat.py --queries 4`, against a real uvicorn (not the
+in-process ASGI transport, which buffers and cannot measure TTFB).
+
+| query | llm_calls | ttfb | total | outcome |
+|---|---|---|---|---|
+| ordinary | 2 | 0.24s | ~4.4s | 2 stops, no violations |
+| refinement | 2 | 0.01s | 4.52s | kept the pinned stop, changed the other |
+| over-constrained | 2 | 0.01s | 4.05s | 1 stop **with** caveats naming the relaxation |
+| impossible | 3 | 0.01s | 6.01s | **no itinerary**, explains why |
+
+| target | result |
+|---|---|
+| <= 3 LLM calls | **3** max, 2 typical ✅ |
+| first SSE event < 1s | **0.25s** worst ✅ |
+| p50 < 6s end-to-end | **4.05-4.64s** over five runs ✅ |
+
+**All four checks passed and every target was met.**
+
+### Re-measured 2026-08-06 after the third review: p50 now MISSED ❌
+
+The same harness on the shipping commit reports **p50 6.10 / 6.29 / 6.45s over three runs**.
+All four behavioural checks still pass on every run; ttfb 0.24-0.31s and the call budget are
+unchanged. The target itself is **not** being relaxed, and the number is not being reported as
+green.
+
+It is provider drift, not the phase-04 code, and that was established by measurement rather
+than by argument:
+
+| what was measured | p50 |
+|---|---|
+| `554ae09` (pre-review-3), recorded 2026-08-05 | 4.05-4.99s |
+| `554ae09`, **re-run 2026-08-06**, identical code | 5.60 / 5.87 / 6.21 / 8.45s |
+| `5991653` (shipping), 2026-08-06 | 6.10 / 6.29 / 6.45s |
+
+Interleaved A/B pairs run back to back on the same afternoon put the post-fix code **ahead**
+of the pre-fix code twice (base 6.21 vs head 5.52; base 8.45 vs head 5.24), and the LLM call
+count per query is byte-identical across every run (2, 3, 2, 3). A ~1.5s upward shift on
+unchanged code is the whole story; the review-3 fixes add no model calls and no network work.
+
+Accepted for now (user's call, 2026-08-06): ship it and record the number. The levers when it
+matters are the frontend's own streaming — the first SSE frame still lands in ~0.25s, so the
+user sees progress long before the total — and caching. Both belong to phases 06/07, not here.
+`scripts/smoke_chat.py` correctly still **exits 1** on this; that is the harness working.
+
+### The model was chosen by measurement, not by default
+
+The first passing run used `gpt-4o-mini` and missed p50 at 6.44s. A breakdown showed
+~93% of a request is provider latency on two sequential calls that cannot be
+parallelised (parse 1.8-2.6s, compose 2.8-3.7s, retrieval 0.4-0.9s, everything else
+0.05s), so the only honest levers were a different model or a worse answer.
+
+Benchmarked on the four smoke queries:
+
+| model | p50 | outcome |
+|---|---|---|
+| `gpt-4o-mini` | 6.44s | all pass, misses the target |
+| `gpt-4.1-nano` | 5.19s | **FAILS the refinement turn** |
+| `gpt-5.4-mini` | 3.97-4.99s | all pass, over three runs |
+| `gpt-5-mini` / `gpt-5-nano` | 27-40s per request | reasoning models; disqualified |
+
+`gpt-4.1-nano` is fast but did not reliably mark which slot to keep, so a refinement
+silently changed nothing. Speed is worth nothing if the refinement turn breaks.
+`gpt-5.4-mini` is now the checked-in default. This is exactly the swap v2's config
+was built for: one line of YAML, no code change, because there is no registry and no
+adapter layer.
 
 ## Verification
 

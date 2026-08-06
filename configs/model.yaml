@@ -4,12 +4,34 @@
 # these values. This file is the checked-in default so a fresh clone runs
 # without a populated .env.
 #
-# v2's architecture must work with any structured-output-capable model;
-# gpt-4o-mini is the cheap/fast anchor, not a hard dependency.
+# v2's architecture must work with any structured-output-capable model; the
+# model below is the cheap/fast anchor, not a hard dependency.
+#
+# Chosen by measurement, 2026-08-05. Benchmarked against the four live smoke
+# queries: gpt-4o-mini p50 6.44s, gpt-5.4-mini p50 3.97-4.99s over three runs
+# with all four queries passing. gpt-4.1-nano was faster still (p50 5.19s) but
+# FAILED the refinement turn -- it did not reliably mark which slot to keep --
+# and gpt-5-mini/gpt-5-nano are reasoning models that took 27-40s per request.
+# Speed is worth nothing here if the refinement turn breaks.
 
 provider: openai
-model: gpt-4o-mini
+model: gpt-5.4-mini
 temperature: 0.0
+
+# Per-stage overrides. Anything omitted inherits the flat values above, so
+# deleting these two blocks restores the phase-03 behaviour exactly.
+parse:
+  # Structure extraction. Deterministic on purpose: two identical requests
+  # should produce the same slots.
+  temperature: 0.0
+compose:
+  # Writes the user-facing narrative as well as picking places, so a little
+  # variation reads better. It cannot invent a place whatever the setting is:
+  # app/pipeline/validate.py enforces the candidate lists server-side.
+  #
+  # NOTE: reasoning models accept temperature 1.0 only. Pointing LLM_MODEL at
+  # one means setting this to 1.0 too.
+  temperature: 0.5
 
 embedding:
   provider: openai
@@ -17,8 +39,13 @@ embedding:
   dimensions: 1536
 
 retrieval:
-  # Candidates fetched per retrieval leg before composition.
-  k: 5
+  # Candidates handed to the composer per slot.
+  k: 8
+  # A slot with fewer viable candidates than this triggers the constraint
+  # relaxation ladder (radius -> specificity -> price -> drop the slot).
+  # Raising it makes the ladder fire more eagerly and produces more caveats;
+  # lowering it lets thin slots through un-relaxed.
+  min_candidates: 3
   # The physical table the pgvector queries hit. v1's place_embeddings_v2 is
   # renamed to place_embeddings by scripts/one_time_db_cleanup.sql.
   embedding_table: place_embeddings

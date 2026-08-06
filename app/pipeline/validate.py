@@ -26,14 +26,15 @@ check names that fell below their threshold.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from psycopg2.extras import RealDictCursor
+from pydantic import BaseModel, Field
 
 from app.db import get_conn
 from app.geo import haversine_m
-from app.pipeline.filters import _PRIMARY_TYPE_FAMILIES, family_of
-from app.pipeline.models import Itinerary, Stop
+from app.pipeline.filters import _PRIMARY_TYPE_FAMILIES, family_for_request, family_of
+from app.pipeline.models import Candidate, Itinerary, PlanSpec, Stop, Violation
 
 _log = logging.getLogger(__name__)
 
@@ -82,6 +83,36 @@ _STRICT_TYPE_KEYWORDS: dict[str, frozenset[str]] = {
 }
 
 
+def category_matches(requested_type: str, stop_primary_type: str | None) -> bool:
+    """Family-level per-slot category rule.
+
+    Extracted so `category_compliance` (the eval scorer) and
+    `category_mismatched_slots` (the runtime guard's slot attribution) apply
+    one rule rather than two copies of it. `primary_type=None` on a stop is a
+    strict mismatch: we cannot measure it, but we also cannot pass it.
+
+    The two sides resolve differently on purpose. The stop's `primary_type`
+    came out of the database column, so `family_of` is right for it. The
+    requested type came from the parser, which may spell it "Cocktail Bar",
+    "bar" or "wine_bar", so it goes through `family_for_request`.
+    """
+    want = family_for_request(requested_type)
+    got = family_of(stop_primary_type)
+    return want is not None and got is not None and want == got
+
+
+def category_matches_strict(requested_type: str, stop_primary_type: str | None) -> bool:
+    """Strict per-slot category rule: exact primary_type for mapped keywords.
+
+    Unmapped keywords fall back to `category_matches`, so strict scoring is
+    never *worse* than family scoring for requests outside the lookup table.
+    """
+    expected = _STRICT_TYPE_KEYWORDS.get(requested_type.lower())
+    if expected is not None:
+        return stop_primary_type in expected
+    return category_matches(requested_type, stop_primary_type)
+
+
 def no_hallucinated_place_ids(itinerary: Itinerary) -> float:
     """1.0 iff every committed place_id resolves in places_raw. Zero tolerance."""
     if not itinerary.stops:
@@ -104,35 +135,67 @@ def stop_count_satisfied(itinerary: Itinerary) -> float:
     return 1.0 if len(itinerary.stops) == requested else 0.0
 
 
+def _openness_at_arrival(stops: list[Stop]) -> tuple[list[Stop], list[bool]]:
+    """Is each stop open at its OWN arrival_time. One round-trip for all of them.
+
+    Returns the stops that could be checked (an arrival time is required — we
+    cannot check what we do not know) alongside a verdict per stop, positionally
+    aligned. A place with no hours row counts as open, matching `place_is_open`'s
+    empty-hours behavior: the retrieval filter would not have offered it
+    otherwise.
+
+    The result is keyed by the input array's ORDINALITY, not by `place_id`. The
+    same place can legitimately occupy two slots at two different times — a
+    venue that is both a restaurant and a bar sits in both candidate lists — and
+    a place_id-keyed map collapses its two rows into whichever the planner
+    happened to return last. That silently copies one slot's verdict onto the
+    other: an 18:00 stop inherits a 22:00 "closed" and gets dropped, or a 22:00
+    stop inherits an 18:00 "open" and ships shut. Found by a cross-AI review and
+    reproduced against the corpus.
+
+    Single-sourced rather than written twice so the pre-repair check and the
+    post-routing re-check cannot drift into asking subtly different questions.
+    """
+    checkable = [s for s in stops if s.arrival_time is not None]
+    if not checkable:
+        return [], []
+    with get_conn() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT t.idx,
+                   place_is_open(pr.regular_opening_hours, t.arrival) AS is_open
+              FROM unnest(%s::text[], %s::timestamptz[])
+                   WITH ORDINALITY AS t(place_id, arrival, idx)
+              JOIN places_raw pr ON pr.place_id = t.place_id
+            """,
+            [[s.place_id for s in checkable], [s.arrival_time for s in checkable]],
+        )
+        verdicts = {row["idx"]: bool(row["is_open"]) for row in cur.fetchall()}
+    # ORDINALITY is 1-based. A stop with no row is absent from the JOIN, not
+    # closed.
+    return checkable, [verdicts.get(i, True) for i in range(1, len(checkable) + 1)]
+
+
 def temporal_coherence(itinerary: Itinerary) -> float:
     """1.0 iff every stop is open at its planned arrival_time per place_is_open.
 
     Stops without an arrival_time are skipped (we can't check what we don't
-    know). Stops without hours data are treated as open (matches the SQL
-    helper's empty-hours behavior — the retrieval filter would not have
-    picked them on `must_be_open`).
-
-    Coalesces all stops into one parametrized query via `unnest` so a 5-stop
-    itinerary is one round-trip, not five."""
-    checkable = [s for s in itinerary.stops if s.arrival_time is not None]
+    know). Stops without hours data are treated as open."""
+    checkable, is_open = _openness_at_arrival(itinerary.stops)
     if not checkable:
         return 1.0
-    pids = [s.place_id for s in checkable]
-    arrivals = [s.arrival_time for s in checkable]
-    with get_conn() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-        cur.execute(
-            """
-            SELECT pr.place_id,
-                   place_is_open(pr.regular_opening_hours, t.arrival) AS is_open
-              FROM unnest(%s::text[], %s::timestamptz[]) AS t(place_id, arrival)
-              JOIN places_raw pr ON pr.place_id = t.place_id
-            """,
-            [pids, arrivals],
-        )
-        results = {row["place_id"]: bool(row["is_open"]) for row in cur.fetchall()}
-    # Stops missing from the result (no row) treat as open per docstring.
-    open_count = sum(1 for s in checkable if results.get(s.place_id, True))
-    return open_count / len(checkable)
+    return sum(is_open) / len(checkable)
+
+
+def closed_at_arrival(stops: list[Stop]) -> list[Stop]:
+    """Which of these stops is shut at its own arrival_time.
+
+    The same question `temporal_coherence` asks, answered per stop instead of
+    as a fraction: that is what lets `repair` substitute the offender and the
+    drop rule remove it, neither of which can act on an itinerary-wide score.
+    """
+    checkable, is_open = _openness_at_arrival(stops)
+    return [stop for stop, open_then in zip(checkable, is_open, strict=True) if not open_then]
 
 
 def geographic_coherence(itinerary: Itinerary) -> float:
@@ -280,12 +343,11 @@ def category_compliance(itinerary: Itinerary) -> float | None:
         return 1.0
     overlap = min(len(requested), len(itinerary.stops))
     denom = max(len(requested), len(itinerary.stops))
-    matches = 0
-    for i in range(overlap):
-        want = family_of(requested[i])
-        got = family_of(itinerary.stops[i].primary_type)
-        if want is not None and got is not None and want == got:
-            matches += 1
+    matches = sum(
+        1
+        for i in range(overlap)
+        if category_matches(requested[i], itinerary.stops[i].primary_type)
+    )
     return matches / denom
 
 
@@ -306,18 +368,11 @@ def category_compliance_strict(itinerary: Itinerary) -> float:
         return 1.0
     overlap = min(len(requested), len(itinerary.stops))
     denom = max(len(requested), len(itinerary.stops))
-    matches = 0
-    for i in range(overlap):
-        stop_primary_type = itinerary.stops[i].primary_type
-        expected = _STRICT_TYPE_KEYWORDS.get(requested[i].lower())
-        if expected is not None:
-            if stop_primary_type in expected:
-                matches += 1
-            continue
-        want = family_of(requested[i])
-        got = family_of(stop_primary_type)
-        if want is not None and got is not None and want == got:
-            matches += 1
+    matches = sum(
+        1
+        for i in range(overlap)
+        if category_matches_strict(requested[i], itinerary.stops[i].primary_type)
+    )
     return matches / denom
 
 
@@ -422,3 +477,337 @@ def itinerary_violations(itinerary: Itinerary) -> list[str]:
     _try("constraints_satisfied", constraints_satisfied)
     _try("rationale_stop_alignment", rationale_stop_alignment)
     return failed
+
+
+# ---------------------------------------------------------------------------
+# Phase 04: the runtime guard.
+#
+# `itinerary_violations` above stays as the offline eval entry point (nine
+# scores, one flat list of names, fail-open throughout — v1's behavior). What
+# the request path calls is `validate()` below, which differs in three ways
+# the phase-04 spec asked for:
+#
+#   1. hallucinated place_ids are redefined as "not in the candidate lists we
+#      handed the composer". That is strictly stronger than v1's "resolves in
+#      places_raw" — a real SF restaurant we never offered is still a
+#      fabrication — and it removes a database round-trip from the guard.
+#   2. every violation carries the SLOT it belongs to, so `repair` can pull a
+#      substitute from that slot's candidate list instead of guessing.
+#   3. failure modes are split rather than uniformly fail-open. See
+#      `ValidationResult`.
+# ---------------------------------------------------------------------------
+
+# What the user is told when a DB-backed check could not run. Phrased as a
+# limit on what we verified, not as an internal error: "could not reach the
+# database" is not information a diner can act on.
+_UNVERIFIED_CAVEAT: dict[str, str] = {
+    "temporal_coherence": (
+        "I could not confirm opening hours just now, so please check before you set out."
+    ),
+    "constraints_satisfied": (
+        "I could not re-check price and rating against our records for this itinerary."
+    ),
+}
+
+# Said when we know a stop is shut but not WHICH one. The slotless violation
+# that results is unrepairable and undroppable by construction, so the stop
+# ships; the only honest thing left is to say so. Same fail-open-but-loudly
+# rule the DB-backed checks follow everywhere else.
+_UNATTRIBUTED_CLOSURE_CAVEAT = (
+    "One of these places looks closed at the time you would arrive and I could not "
+    "work out which, so please check opening hours before you set out."
+)
+
+
+class ValidationResult(BaseModel):
+    """What the guard found, split by what the caller should do about it.
+
+    `violations` drive repair. `caveats` do not: there is nothing to repair
+    about a database being unreachable, and letting one trigger the bounded
+    compose retry would spend an LLM call to re-learn that Postgres is still
+    down. They ride the `done` event instead, alongside the retrieval
+    relaxations, so the honesty story is the same in both directions: anything
+    we could not do, we say.
+    """
+
+    violations: list[Violation] = Field(default_factory=list)
+    caveats: list[str] = Field(default_factory=list)
+    unverified_checks: list[str] = Field(
+        default_factory=list,
+        description="DB-backed checks that could not run. Parallel to `caveats`.",
+    )
+
+    @property
+    def ok(self) -> bool:
+        return not self.violations
+
+
+def candidate_place_ids(candidates: Mapping[int, list[Candidate]]) -> set[str]:
+    """Every place_id the composer was allowed to choose from, across all slots."""
+    return {c.place_id for hits in candidates.values() for c in hits}
+
+
+def hallucinated_stops(
+    itinerary: Itinerary, candidates: Mapping[int, list[Candidate]]
+) -> list[Stop]:
+    """Stops whose place_id was never offered to the composer.
+
+    Membership is checked across ALL slots, not per slot, because the rule the
+    plan states is "appeared in the candidate lists it was given". Putting a
+    real, offered place in the wrong slot is a category-compliance problem;
+    calling it a hallucination would misreport it and send repair after the
+    wrong fix.
+    """
+    allowed = candidate_place_ids(candidates)
+    return [s for s in itinerary.stops if s.place_id not in allowed]
+
+
+def category_mismatched_slots(itinerary: Itinerary, *, strict: bool = False) -> list[int]:
+    """Slots whose committed stop is the wrong kind of place.
+
+    Indexes `requested_primary_types` by `stop.slot` rather than by position.
+    They are the same thing until the relaxation ladder drops a slot, after
+    which a positional read compares a surviving stop against the *dropped*
+    slot's request and blames the wrong slot. `parse` sets
+    `requested_primary_types` from `spec.slots`, so slot i is always entry i.
+    """
+    requested = itinerary.constraints.requested_primary_types
+    if not requested:
+        return []
+    rule = category_matches_strict if strict else category_matches
+    mismatched: list[int] = []
+    for stop in itinerary.stops:
+        if not 0 <= stop.slot < len(requested):
+            continue  # slot_in_spec reports this; do not blame it twice
+        want = requested[stop.slot]
+        if not _is_interpretable(want, strict=strict):
+            # We cannot tell what was asked for, so we cannot say the stop is
+            # wrong. Abstaining is the honest reading; blaming the stop would
+            # make every unrecognised category a permanent false violation
+            # that `repair` can never clear.
+            continue
+        if not rule(want, stop.primary_type):
+            mismatched.append(stop.slot)
+    return mismatched
+
+
+def _is_interpretable(requested_type: str, *, strict: bool) -> bool:
+    """Can we turn this requested category into something checkable at all?
+
+    Strict scoring can also work from `_STRICT_TYPE_KEYWORDS`, so a cuisine
+    word like "omakase" is checkable strictly even though it names no family.
+    """
+    if strict and requested_type.lower() in _STRICT_TYPE_KEYWORDS:
+        return True
+    return family_for_request(requested_type) is not None
+
+
+def _primary_type_at(itinerary: Itinerary, slot: int) -> str | None:
+    for stop in itinerary.stops:
+        if stop.slot == slot:
+            return stop.primary_type
+    return None
+
+
+def validate(
+    itinerary: Itinerary,
+    spec: PlanSpec,
+    candidates: Mapping[int, list[Candidate]],
+    unfilled_slots: list[int] | None = None,
+) -> ValidationResult:
+    """The runtime guard, run once between compose and retime.
+
+    `unfilled_slots` is not in the phase-04 spec's signature and is needed:
+    when the relaxation ladder honestly drops a slot it has already told the
+    user so, and counting that same gap again as a `stop_count_satisfied`
+    violation would send `repair` looking for a stop that provably does not
+    exist. Decision logged in PROGRESS.md.
+    """
+    dropped = set(unfilled_slots or ())
+    violations: list[Violation] = []
+    caveats: list[str] = []
+    unverified: list[str] = []
+
+    # --- pure checks: fail CLOSED -------------------------------------------
+    # A raise here is a bug in this module, not an environmental problem, and
+    # swallowing it would ship an itinerary nothing actually checked.
+
+    def _closed(name: str, run: Callable[[], list[Violation]]) -> None:
+        try:
+            violations.extend(run())
+        except Exception as e:  # noqa: BLE001 - deliberately converted to a violation
+            _log.exception("pure check %s raised; failing closed", name)
+            violations.append(
+                Violation(check=name, detail=f"check could not be evaluated: {e}")
+            )
+
+    def _hallucinated() -> list[Violation]:
+        return [
+            Violation(
+                check="no_hallucinated_place_ids",
+                slot=stop.slot,
+                detail=(
+                    f"place_id {stop.place_id!r} was not in any candidate list "
+                    f"given to the composer"
+                ),
+            )
+            for stop in hallucinated_stops(itinerary, candidates)
+        ]
+
+    def _stop_count() -> list[Violation]:
+        requested = itinerary.constraints.num_stops
+        if requested is None:
+            return []
+        # Slots the ladder gave up on are already reported as relaxations.
+        expected = requested - len({s for s in dropped if s < requested})
+        if len(itinerary.stops) == expected:
+            return []
+        return [
+            Violation(
+                check="stop_count_satisfied",
+                detail=f"expected {expected} stops, got {len(itinerary.stops)}",
+            )
+        ]
+
+    def _category(name: str, *, strict: bool) -> Callable[[], list[Violation]]:
+        def run() -> list[Violation]:
+            requested = itinerary.constraints.requested_primary_types
+            return [
+                Violation(
+                    check=name,
+                    slot=slot,
+                    detail=(
+                        f"slot {slot} asked for {requested[slot]!r}, got "
+                        f"{_primary_type_at(itinerary, slot)!r}"
+                    ),
+                )
+                for slot in category_mismatched_slots(itinerary, strict=strict)
+            ]
+
+        return run
+
+    def _rationale() -> list[Violation]:
+        return [
+            Violation(
+                check="rationale_stop_alignment",
+                slot=stop.slot,
+                detail=f"rationale does not describe {stop.name!r}",
+            )
+            for stop in itinerary.stops
+            if not is_rationale_aligned(stop)
+        ]
+
+    def _scalar(name: str, fn: Callable[[Itinerary], float | None]) -> Callable[[], list[Violation]]:
+        """Wrap a whole-itinerary scorer that has no single offending slot."""
+
+        def run() -> list[Violation]:
+            score = fn(itinerary)
+            if score is None or score >= CRITIQUE_THRESHOLDS[name]:
+                return []
+            return [Violation(check=name, detail=f"score {score:.2f} below threshold")]
+
+        return run
+
+    def _slot_exists() -> list[Violation]:
+        """A stop pinned to a slot the plan never had is unattributable.
+
+        `repair` would have no candidate list to substitute from, and the
+        frontend would render it against nothing.
+        """
+        known = {slot.index for slot in spec.slots}
+        return [
+            Violation(
+                check="slot_in_spec",
+                slot=stop.slot,
+                detail=f"slot {stop.slot} is not one of the {len(known)} planned slots",
+            )
+            for stop in itinerary.stops
+            if stop.slot not in known
+        ]
+
+    def _pinned_slots_untouched() -> list[Violation]:
+        """Refinement turns must leave the slots the user did not mention alone.
+
+        This is the surviving half of v1's `refinement_minimal_edit`: the part
+        that is a hard rule rather than an eval-harness score. `parse` sets
+        `keep_place_id` on every slot the user did not ask to change, and the
+        composer is told to honor it — but told is not enforced.
+        """
+        out: list[Violation] = []
+        by_slot = {stop.slot: stop for stop in itinerary.stops}
+        for slot in spec.slots:
+            if slot.keep_place_id is None or slot.index in dropped:
+                continue
+            stop = by_slot.get(slot.index)
+            if stop is None or stop.place_id != slot.keep_place_id:
+                out.append(
+                    Violation(
+                        check="pinned_slot_changed",
+                        slot=slot.index,
+                        detail=(
+                            f"slot {slot.index} was pinned to {slot.keep_place_id!r} but "
+                            f"came back as {stop.place_id if stop else None!r}"
+                        ),
+                    )
+                )
+        return out
+
+    _closed("no_hallucinated_place_ids", _hallucinated)
+    _closed("slot_in_spec", _slot_exists)
+    _closed("pinned_slot_changed", _pinned_slots_untouched)
+    _closed("stop_count_satisfied", _stop_count)
+    _closed("category_compliance", _category("category_compliance", strict=False))
+    _closed("category_compliance_strict", _category("category_compliance_strict", strict=True))
+    _closed("geographic_coherence", _scalar("geographic_coherence", geographic_coherence))
+    _closed(
+        "walking_budget_respected", _scalar("walking_budget_respected", walking_budget_respected)
+    )
+    _closed("rationale_stop_alignment", _rationale)
+
+    # --- DB-backed checks: fail OPEN, but never silently --------------------
+    # Resolved as module globals at call time so tests (and any future
+    # instrumentation) can substitute them, and so the pair stays visible here
+    # rather than hiding behind a name lookup.
+    db_backed: list[tuple[str, Callable[[Itinerary], float | None]]] = [
+        ("temporal_coherence", temporal_coherence),
+        ("constraints_satisfied", constraints_satisfied),
+    ]
+    for name, fn in db_backed:
+        try:
+            score = fn(itinerary)
+        except Exception as e:  # noqa: BLE001 - availability over strictness, loudly
+            _log.warning("db-backed check %s could not run: %s", name, e)
+            unverified.append(name)
+            caveats.append(_UNVERIFIED_CAVEAT[name])
+            continue
+        if score is None or score >= CRITIQUE_THRESHOLDS[name]:
+            continue
+        if name == "temporal_coherence":
+            # Attribute it to the stops that are actually shut. Without this
+            # the violation carries slot=None, and BOTH `repair` and the
+            # drop rule skip slotless violations -- so a closed venue could
+            # never be substituted and could never be dropped, which is most
+            # of what those two exist for. Found by a cross-AI review.
+            try:
+                shut = closed_at_arrival(itinerary.stops)
+            except Exception:  # noqa: BLE001 - fall back to the itinerary-wide form
+                _log.warning("could not attribute a closure to a stop", exc_info=True)
+                shut = []
+            if shut:
+                violations.extend(
+                    Violation(
+                        check=name,
+                        slot=stop.slot,
+                        detail=f"{stop.name} is closed at {stop.arrival_time:%H:%M}",
+                    )
+                    for stop in shut
+                )
+                continue
+            # The score already told us something is shut, and attribution
+            # just failed. The slotless violation below cannot be repaired or
+            # dropped, so the closed venue ships either way -- say so rather
+            # than let it through in silence. Found by a cross-AI review.
+            caveats.append(_UNATTRIBUTED_CLOSURE_CAVEAT)
+        violations.append(Violation(check=name, detail=f"score {score:.2f} below threshold"))
+
+    return ValidationResult(violations=violations, caveats=caveats, unverified_checks=unverified)
