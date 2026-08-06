@@ -12,6 +12,8 @@ back usable") live in tests/e2e/.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from app.pipeline.models import SlotSpec
@@ -61,6 +63,18 @@ class TestSoften:
             ("omakase vegan sushi dinner", ["vegan"]),
             ("halal korean barbecue dinner", ["halal"]),
             ("gluten free pasta dinner", ["gluten free"]),
+            # Punctuation must not matter on EITHER side. A cross-AI review
+            # found that comparing whitespace tokens meant dietary
+            # "gluten-free" protected nothing in "gluten free bakery", which
+            # softened to "bakery" and relaxed the one constraint the ladder
+            # may never touch. The original cases all happened to tokenise
+            # identically on both sides, which is why they missed it.
+            ("gluten free bakery", ["gluten-free"]),
+            ("gluten-free bakery", ["gluten free"]),
+            ("gluten-free bakery", ["gluten-free"]),
+            ("plant based dinner", ["plant-based"]),
+            ("VEGAN dinner spot", ["vegan"]),
+            ("vegan dinner spot", ["Vegan"]),
         ],
     )
     def test_never_drops_a_dietary_word(self, query, dietary):
@@ -68,10 +82,18 @@ class TestSoften:
         # "vegan ramen" softened to "ramen" is wrong, not vague, and this is
         # the one place the never-relax rule has to be enforced in free text
         # rather than by structure.
+        #
+        # The comparison normalises independently of the implementation, so a
+        # bug in the module's own normaliser cannot make this pass. Asserting
+        # on raw substrings is what let the hyphen case slip through: it made
+        # "gluten-free" and "gluten free" look like different requirements.
+        def concept_words(text: str) -> set[str]:
+            return {w for w in re.split(r"[^a-z0-9]+", text.lower()) if w}
+
         for variant in soften(query, dietary):
             for term in dietary:
-                for word in term.split():
-                    assert word in variant.lower(), f"{word!r} dropped from {variant!r}"
+                missing = concept_words(term) - concept_words(variant)
+                assert not missing, f"{sorted(missing)} dropped from {variant!r}"
 
     def test_a_fully_protected_query_softens_to_nothing(self):
         # Nothing is safe to drop, so it stops rather than dropping a

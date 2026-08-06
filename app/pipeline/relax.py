@@ -29,6 +29,7 @@ and a dietary requirement is a safety issue rather than a preference.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 
 from app.pipeline.models import Relaxation, SlotSpec
@@ -82,6 +83,17 @@ class Rung:
     relaxations: tuple[Relaxation, ...] = ()
 
 
+def _normalise(text: str) -> set[str]:
+    """Lowercase alphanumeric words, with punctuation as a separator.
+
+    "gluten-free" and "gluten free" have to compare equal here. They do not if
+    you split on whitespace: `"gluten-free".split()` is one token that matches
+    neither "gluten" nor "free", so a dietary requirement written with a hyphen
+    protected nothing at all. See `soften`.
+    """
+    return {word for word in re.split(r"[^a-z0-9]+", text.lower()) if word}
+
+
 def soften(query_text: str, dietary: list[str] | tuple[str, ...] = ()) -> list[str]:
     """Progressively less specific variants of a query, most specific first.
 
@@ -94,13 +106,24 @@ def soften(query_text: str, dietary: list[str] | tuple[str, ...] = ()) -> list[s
     a wrong one, and "vegan ramen" softened to "ramen" is wrong rather than
     vague. This is the one place the ladder's never-relax rule needs enforcing
     in text rather than in structure, because query_text is free-form.
+
+    Both sides are normalised through `_normalise` rather than compared as
+    whitespace tokens. The earlier version compared literals, so
+    `dietary=["gluten-free"]` against `query_text="gluten free bakery"`
+    protected neither word and softened to "bakery" -- silently relaxing the
+    one constraint the ladder is forbidden to touch. Found by a cross-AI
+    review; the original tests only covered the spelling where both sides
+    happened to tokenise the same way.
     """
-    protected = {word.lower() for term in dietary for word in term.split()}
+    protected: set[str] = set()
+    for term in dietary:
+        protected |= _normalise(term)
+
     words = query_text.split()
     variants: list[str] = []
     while len(words) > 1 and len(variants) < MAX_SOFTENED_VARIANTS:
         droppable = next(
-            (i for i, word in enumerate(words) if word.lower().strip(",") not in protected),
+            (i for i, word in enumerate(words) if not (_normalise(word) & protected)),
             None,
         )
         if droppable is None:

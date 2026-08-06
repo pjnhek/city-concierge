@@ -166,6 +166,32 @@ def temporal_coherence(itinerary: Itinerary) -> float:
     return open_count / len(checkable)
 
 
+def closed_at_arrival(stops: list[Stop]) -> list[Stop]:
+    """Which of these stops is shut at its own arrival_time.
+
+    Shares `temporal_coherence`'s query and its semantics exactly -- one
+    round-trip via `unnest`, and a place with no hours data counts as open,
+    because the retrieval filter would not have offered it otherwise. Split
+    out so the post-routing re-check in `run.py` cannot drift into asking a
+    subtly different question than the check that runs before repair.
+    """
+    checkable = [s for s in stops if s.arrival_time is not None]
+    if not checkable:
+        return []
+    with get_conn() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT pr.place_id,
+                   place_is_open(pr.regular_opening_hours, t.arrival) AS is_open
+              FROM unnest(%s::text[], %s::timestamptz[]) AS t(place_id, arrival)
+              JOIN places_raw pr ON pr.place_id = t.place_id
+            """,
+            [[s.place_id for s in checkable], [s.arrival_time for s in checkable]],
+        )
+        results = {row["place_id"]: bool(row["is_open"]) for row in cur.fetchall()}
+    return [s for s in checkable if not results.get(s.place_id, True)]
+
+
 def geographic_coherence(itinerary: Itinerary) -> float:
     """1.0 iff every consecutive pair fits within a per-leg walking budget.
 

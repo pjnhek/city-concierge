@@ -32,7 +32,7 @@ from app.pipeline.retrieve import (
     retrieve_candidates,
     unenforceable_dietary,
 )
-from app.pipeline.validate import ValidationResult, validate
+from app.pipeline.validate import ValidationResult, closed_at_arrival, validate
 from app.services.booking import propose_booking_from_details
 
 _log = logging.getLogger(__name__)
@@ -109,6 +109,89 @@ async def _enrich_bookings(itinerary: Itinerary) -> list[Stop]:
                     "booking_provider": proposal.provider,
                 }
             )
+        )
+    return out
+
+
+async def _hours_after_retiming(
+    itinerary: Itinerary, seeded: dict[int, datetime | None]
+) -> list[str]:
+    """Re-check opening hours against the arrival times we will actually show.
+
+    Validation runs BEFORE `retime`, because that is where a violation can
+    still be repaired. But `retime` is exactly what changes the arrival times:
+    a venue that was open at its estimated 22:45 can land at 23:10 once real
+    walking legs are applied, ten minutes after it closes. Validating only the
+    estimate means the itinerary we hand over was never checked at the times
+    printed on it.
+
+    Too late to repair by then -- substituting here would invalidate every
+    later leg and need another routing call -- so this is a caveat, not a
+    violation. Saying "check before you set out" is honest; saying nothing is
+    the silent version of the same problem.
+
+    Only stops whose time actually MOVED are re-checked, so the common case
+    (routing agrees with the estimate) costs no query at all.
+    """
+    moved = [
+        stop
+        for stop in itinerary.stops
+        if stop.arrival_time is not None and seeded.get(stop.slot) != stop.arrival_time
+    ]
+    if not moved:
+        return []
+    try:
+        closed = await asyncio.to_thread(closed_at_arrival, moved)
+    except Exception:  # noqa: BLE001 - same fail-open rule as the DB-backed checks
+        _log.warning("post-routing hours re-check could not run", exc_info=True)
+        return [
+            "Real walking times shifted your arrival times and I could not re-check "
+            "opening hours against them, so please confirm before you set out."
+        ]
+    return [
+        f"{stop.name} may already be closed by the time you arrive "
+        f"({stop.arrival_time:%H:%M}) once real walking times are counted."
+        for stop in closed
+    ]
+
+
+_PINNED_CAVEAT: dict[str, str] = {
+    "temporal_coherence": "may not be open at the time this itinerary now starts",
+    "constraints_satisfied": "no longer fits the budget or rating you asked for",
+    "category_compliance": "is not the kind of place this stop now calls for",
+    "category_compliance_strict": "is not the kind of place this stop now calls for",
+}
+
+
+def _pinned_slot_caveats(
+    itinerary: Itinerary, spec: PlanSpec, validation: ValidationResult
+) -> list[str]:
+    """Say so when a slot the user kept has a problem nobody could fix.
+
+    A pinned slot deliberately bypasses retrieval's filters -- including the
+    opening-hours filter that is otherwise never relaxed -- because the user
+    explicitly asked to keep that place. Honouring that is right. Doing it
+    silently is not: a refinement that moves the evening to 23:00 can leave
+    the kept dinner spot shut, `repair` is forbidden from substituting a
+    pinned slot, and the retry cannot help either. Without this the itinerary
+    just quietly schedules a closed restaurant. Found by a cross-AI review.
+    """
+    pinned = {s.index for s in spec.slots if s.keep_place_id is not None}
+    if not pinned:
+        return []
+    names = {stop.slot: stop.name for stop in itinerary.stops}
+    seen: set[tuple[int, str]] = set()
+    out: list[str] = []
+    for violation in validation.violations:
+        if violation.slot not in pinned or violation.check not in _PINNED_CAVEAT:
+            continue
+        key = (violation.slot, _PINNED_CAVEAT[violation.check])
+        if key in seen:
+            continue
+        seen.add(key)
+        name = names.get(violation.slot, "the stop you kept")
+        out.append(
+            f"I kept {name} as you asked, but it {_PINNED_CAVEAT[violation.check]}."
         )
     return out
 
@@ -250,9 +333,12 @@ async def run_pipeline(
     if best is not None:
         itinerary, validation = best
     caveats += validation.caveats
+    caveats += _pinned_slot_caveats(itinerary, spec, validation)
 
     await emit("phase", {"phase": "routing"})
+    seeded_arrivals = {s.slot: s.arrival_time for s in itinerary.stops}
     itinerary = await retime(itinerary)
+    caveats += await _hours_after_retiming(itinerary, seeded_arrivals)
     itinerary = itinerary.model_copy(update={"stops": await _enrich_bookings(itinerary)})
 
     if retrieval.unfilled_slots:

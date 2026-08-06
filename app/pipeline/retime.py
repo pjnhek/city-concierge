@@ -32,6 +32,23 @@ from app.services.directions import DEFAULT_MODE, route_legs
 _log = logging.getLogger(__name__)
 
 
+def _fold_skipped_dwell(
+    stops: list[Stop], geocoded_indices: list[int], leg_durations_min: list[float]
+) -> list[float]:
+    """Add back the dwell time of stops that were skipped for lack of coordinates.
+
+    Leg i runs from `geocoded_indices[i]` to `geocoded_indices[i + 1]`. Every
+    stop strictly between them is one we could not route through but the user
+    still visits, so its planned duration belongs in that leg.
+    """
+    out: list[float] = []
+    for i, duration in enumerate(leg_durations_min[: len(geocoded_indices) - 1]):
+        start, end = geocoded_indices[i], geocoded_indices[i + 1]
+        skipped = sum(stop.planned_duration_min for stop in stops[start + 1 : end])
+        out.append(duration + skipped)
+    return out
+
+
 async def retime(itinerary: Itinerary) -> Itinerary:
     """Best-effort reconciliation of arrival_times against real routing.
 
@@ -67,6 +84,15 @@ async def retime(itinerary: Itinerary) -> Itinerary:
     try:
         result = await route_legs(coords, mode=DEFAULT_MODE)
         leg_durations_min = [leg.duration_s / 60 for leg in result.legs]
+        # A stop we skipped for lack of coordinates still takes time to visit.
+        # `chain_arrival_times` only sees the geocoded run, so it would credit
+        # the dwell of the geocoded predecessor and silently drop the skipped
+        # stop's: A (30 min) -> B (no coords, 60 min) -> C would put C an hour
+        # before B is finished. Fold the missing dwell into the leg that
+        # spans it. Found by a cross-AI review.
+        leg_durations_min = _fold_skipped_dwell(
+            itinerary.stops, geocoded_indices, leg_durations_min
+        )
         retimed_run = chain_arrival_times(geocoded_stops, leg_durations_min)
         new_stops = list(itinerary.stops)
         for index, retimed_stop in zip(geocoded_indices, retimed_run, strict=True):

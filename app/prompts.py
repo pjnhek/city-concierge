@@ -43,9 +43,10 @@ Rules that matter:
   requirement; "I want Thai" goes in `query_text`, not here. These are the one
   constraint that is never loosened, so putting a preference here can make a
   request impossible to answer.
-- `price_max` and `price_level_max` use Google's 0-4 scale: 0 free,
-  1 inexpensive, 2 moderate, 3 expensive, 4 very expensive. Only set them if
-  the user said something about money.
+- `price_max` and `price_level_max` are a 0-4 BAND, never an amount of money:
+  0 free, 1 inexpensive, 2 moderate, 3 expensive, 4 very expensive. "Under $15
+  a head" is 1, not 15. "Nothing too pricey" is 2. Only set them if the user
+  said something about money, and never write a number above 4.
 - `start_time` is a day offset plus a wall-clock time. `day_offset` is 0 for
   today and 1 for tomorrow. Never try to work out a calendar date.
 - Leave anything the user did not say as null. Do not infer a neighborhood

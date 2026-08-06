@@ -16,7 +16,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 
 from fastapi import FastAPI
@@ -163,9 +163,17 @@ async def chat(request: ChatRequest) -> StreamingResponse:
                 yield frame
         finally:
             # A client that disconnects mid-stream must not leave the pipeline
-            # running: it holds a DB connection and an open OpenAI request.
+            # running: it holds a pooled DB connection and an open model
+            # request. Cancelling is not enough on its own -- cancellation is
+            # cooperative, so the task is still live at this point and would
+            # otherwise be reaped later with "Task exception was never
+            # retrieved". Await it to completion, and swallow whatever it
+            # raises on the way down: the client is already gone, so there is
+            # nobody left to tell.
             if not task.done():
                 task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
 
     return StreamingResponse(
         event_stream(),

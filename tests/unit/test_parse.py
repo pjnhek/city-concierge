@@ -448,3 +448,67 @@ class TestRenderParseUserPrompt:
 
         assert VALID_PID not in rendered
         assert "place_id" not in rendered
+
+
+class TestPriceCoercion:
+    """Regression: a dollar figure in a rank field crashed the request.
+
+    "under $15 a head" came back from the real model as `price_max=15`.
+    `SlotSpec` correctly rejects that (the scale is 0-4), so the whole request
+    died with a 500. OpenAI's structured outputs do NOT enforce
+    `minimum`/`maximum` -- the strict schema subset ignores them -- so the
+    prompt saying "0-4" is guidance, never a guarantee.
+
+    Found by the live smoke test on its first over-constrained query. No
+    faked-model test could have found it, because a fake sends what the schema
+    says rather than what a model actually does.
+    """
+
+    @pytest.mark.parametrize("rank", [0, 1, 2, 3, 4])
+    def test_a_valid_rank_passes_through_untouched(self, rank):
+        assert parse.coerce_price_rank(rank) == rank
+
+    def test_none_stays_none(self):
+        assert parse.coerce_price_rank(None) is None
+
+    @pytest.mark.parametrize(
+        ("dollars", "expected_rank"),
+        [(5, 1), (10, 1), (15, 2), (25, 2), (30, 3), (50, 3), (80, 4), (500, 4)],
+    )
+    def test_a_dollar_amount_is_read_as_dollars_not_clamped(self, dollars, expected_rank):
+        # Clamping 15 to 4 would turn "cheap" into "very expensive" and answer
+        # the opposite of the question the user asked. Converting is the only
+        # reading that preserves intent.
+        assert parse.coerce_price_rank(dollars) == expected_rank
+
+    def test_a_cheap_budget_never_becomes_an_expensive_one(self):
+        # The property that actually matters, stated directly.
+        assert parse.coerce_price_rank(15) < 4
+
+    def test_a_negative_is_treated_as_unstated(self):
+        assert parse.coerce_price_rank(-1) is None
+
+    def test_an_out_of_range_price_no_longer_crashes_the_request(self):
+        # The end-to-end shape of the bug: this used to raise ValidationError
+        # out of to_plan_spec and become a 500.
+        parsed = ParsedRequest(
+            price_level_max=15,
+            slots=[ParsedSlot(category="restaurant", query_text="dinner", price_max=15)],
+        )
+        spec = parse.to_plan_spec(parsed, None, NOW)
+
+        assert spec.slots[0].price_max == 2
+        assert spec.constraints.price_level_max == 2
+
+    def test_the_dollar_figure_is_kept_rather_than_discarded(self):
+        # The rank is lossy, so the original number is preserved where it
+        # actually belongs instead of being thrown away.
+        parsed = ParsedRequest(price_level_max=15, slots=[])
+        spec = parse.to_plan_spec(parsed, None, NOW)
+        assert spec.constraints.budget_per_person_max == 15
+
+    def test_a_real_rank_is_not_mistaken_for_dollars(self):
+        parsed = ParsedRequest(price_level_max=2, slots=[])
+        spec = parse.to_plan_spec(parsed, None, NOW)
+        assert spec.constraints.price_level_max == 2
+        assert spec.constraints.budget_per_person_max is None

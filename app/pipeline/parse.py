@@ -20,7 +20,9 @@ asserts control over exactly these two things.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import logging
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -29,6 +31,8 @@ from pydantic import BaseModel, Field
 from app.llm import get_llm
 from app.pipeline.models import Itinerary, PlanSpec, SlotSpec, UserConstraints
 from app.prompts import PARSE_SYSTEM_PROMPT, render_parse_user_prompt
+
+_log = logging.getLogger(__name__)
 
 CITY_TZ = ZoneInfo("America/Los_Angeles")
 
@@ -114,7 +118,53 @@ def resolve_start_time(hint: TimeHint | None, now: datetime) -> datetime:
     ) + timedelta(days=hint.day_offset)
     if hint.day_offset == 0 and start < local_now:
         start += timedelta(days=1)
-    return start
+    # Snap a nonexistent wall time onto a real instant. On the spring-forward
+    # Sunday, 02:30 does not exist in San Francisco, and `replace` will happily
+    # build it: Postgres then reads the instant as 03:30 PDT while the booking
+    # link is formatted "02:30", so the hours check and the reservation
+    # disagree. The round trip through UTC resolves it to the instant the
+    # offset actually implies. Found by a cross-AI review.
+    return start.astimezone(timezone.utc).astimezone(CITY_TZ)
+
+
+# Dietary requirements we scan for ourselves rather than trusting the model to
+# label. Each entry is matched with punctuation treated as a space, so
+# "gluten free" and "gluten-free" are the same requirement.
+DIETARY_TERMS: tuple[str, ...] = (
+    "vegan",
+    "vegetarian",
+    "plant based",
+    "halal",
+    "kosher",
+    "gluten free",
+    "dairy free",
+    "nut free",
+)
+
+# Slot categories where a dietary requirement is meaningful and where the
+# schema has something to filter on. Applying "vegan" to a bar slot would
+# bind `serves_vegetarian` on cocktail bars and throw away most of the city
+# for no benefit, so the backstop stays out of those.
+_DIETARY_CATEGORIES: frozenset[str] = frozenset({"restaurant", "cafe", "dessert"})
+
+
+def detect_dietary(message: str) -> list[str]:
+    """Find dietary requirements in the raw message, without asking the model.
+
+    The parse prompt asks for these, and on a live run against gpt-4o-mini it
+    did not supply them: "a vegan dessert place in Bayview open at 3am" came
+    back with `dietary=[]`, so no vegetarian filter bound and the pipeline
+    offered a pizza and shawarma shop. Dietary is the one constraint the
+    ladder may never relax, which makes "the model usually remembers" the
+    wrong standard for it. This is the same principle as the composer's
+    place_ids: state it in the prompt, enforce it in code.
+
+    Deliberately high-precision. It matches whole words only, so "veganuary"
+    or a venue called "The Kosher Deli" in prose will not trip it, and it
+    never infers a requirement from a cuisine.
+    """
+    haystack = " " + re.sub(r"[^a-z0-9]+", " ", message.lower()).strip() + " "
+    return [term for term in DIETARY_TERMS if f" {term} " in haystack]
 
 
 def _walking_budget_m(minutes: int | None) -> int | None:
@@ -123,16 +173,78 @@ def _walking_budget_m(minutes: int | None) -> int | None:
     return int(minutes * 80)  # WALKING_SPEED_M_PER_MIN, ~3 mph
 
 
+# Google's documented price levels, as approximate per-person dollar ceilings.
+# Only used to rescue a dollar figure that arrived in a rank field; a request
+# that states its budget in dollars is answered on the rank this maps to.
+_USD_CEILING_TO_RANK: tuple[tuple[int, int], ...] = ((10, 1), (25, 2), (50, 3))
+
+
+def price_rank_from_usd(usd: int) -> int:
+    """Map a per-person dollar budget onto the 0..4 price_level_rank scale."""
+    for ceiling, rank in _USD_CEILING_TO_RANK:
+        if usd <= ceiling:
+            return rank
+    return 4
+
+
+def coerce_price_rank(value: int | None) -> int | None:
+    """Accept what the model actually sends, not what it was asked to send.
+
+    `price_max` is documented to the model as a 0-4 rank, and OpenAI's
+    structured outputs do NOT enforce `minimum`/`maximum` -- the strict schema
+    subset ignores them. So "under $15 a head" came back as `price_max=15`,
+    which `SlotSpec` correctly rejected and which crashed the whole request
+    with a 500. Found by the live smoke test on its first over-constrained
+    query; no faked-model test could have found it, because a fake sends what
+    the schema says.
+
+    A number above the scale is read as the dollar figure it plainly is and
+    converted. It is NOT clamped: clamping 15 to 4 would turn "cheap" into
+    "very expensive" and answer the opposite of the question. A negative is
+    treated as unstated.
+    """
+    if value is None:
+        return None
+    if 0 <= value <= 4:
+        return value
+    if value > 4:
+        rank = price_rank_from_usd(value)
+        _log.info("price %s is out of the 0-4 rank scale; read as USD -> rank %s", value, rank)
+        return rank
+    _log.warning("ignoring nonsensical price value %s", value)
+    return None
+
+
+def _merge_dietary(from_model: list[str], detected: list[str]) -> list[str]:
+    """Union of both sources, de-duplicated on the normalised concept.
+
+    "gluten-free" from the model and "gluten free" from the scanner are one
+    requirement, not two; keeping both would put a redundant phrase into the
+    query text and the caveats.
+    """
+    merged: dict[str, str] = {}
+    for term in [*from_model, *detected]:
+        key = re.sub(r"[^a-z0-9]+", " ", term.lower()).strip()
+        merged.setdefault(key, term)
+    return list(merged.values())
+
+
 def to_plan_spec(
-    parsed: ParsedRequest, prior: Itinerary | None, now: datetime
+    parsed: ParsedRequest,
+    prior: Itinerary | None,
+    now: datetime,
+    message: str = "",
 ) -> PlanSpec:
     """Map the model's answer onto the pipeline's contract.
 
-    This is where the server takes back control: it resolves the date itself
-    and fills every `keep_place_id` from the PRIOR itinerary rather than from
-    anything the model said.
+    This is where the server takes back control: it resolves the date itself,
+    fills every `keep_place_id` from the PRIOR itinerary rather than from
+    anything the model said, coerces an out-of-scale price, and adds any
+    dietary requirement the model failed to label.
     """
     prior_by_slot = {stop.slot: stop for stop in (prior.stops if prior else [])}
+    detected_dietary = detect_dietary(message)
+    trip_price_max = coerce_price_rank(parsed.price_level_max)
 
     slots: list[SlotSpec] = []
     for index, parsed_slot in enumerate(parsed.slots):
@@ -149,18 +261,30 @@ def to_plan_spec(
                 category=parsed_slot.category,
                 query_text=parsed_slot.query_text,
                 price_max=(
-                    parsed_slot.price_max
+                    coerce_price_rank(parsed_slot.price_max)
                     if parsed_slot.price_max is not None
-                    else parsed.price_level_max
+                    else trip_price_max
                 ),
-                dietary=parsed_slot.dietary,
+                # Union, never replacement: the model may catch a phrasing the
+                # scanner does not, and the scanner catches what the model
+                # forgets. Both directions only ever TIGHTEN a dietary
+                # requirement, which is the safe way to be wrong about one.
+                dietary=_merge_dietary(
+                    parsed_slot.dietary,
+                    detected_dietary if parsed_slot.category in _DIETARY_CATEGORIES else [],
+                ),
                 keep_place_id=keep_place_id,
             )
         )
 
     constraints = UserConstraints(
         party_size=parsed.party_size,
-        price_level_max=parsed.price_level_max,
+        price_level_max=trip_price_max,
+        budget_per_person_max=(
+            parsed.price_level_max
+            if parsed.price_level_max is not None and parsed.price_level_max > 4
+            else None
+        ),
         min_rating=parsed.min_rating,
         neighborhood=parsed.neighborhood,
         num_stops=len(slots) or None,
@@ -199,4 +323,4 @@ async def parse_request(
         # later stage needs a spec, and inventing a default one would answer
         # a question the user did not ask.
         raise ValueError("The model returned no structured plan for this request.")
-    return to_plan_spec(parsed, prior, now)
+    return to_plan_spec(parsed, prior, now, message)

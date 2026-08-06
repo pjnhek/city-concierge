@@ -278,9 +278,15 @@ class TestMissingCoordinates:
         # The ungeocoded middle stop is untouched -- same (missing) arrival_time.
         assert result.stops[1].arrival_time is None
         assert result.stops[1].model_dump() == stops[1].model_dump()
-        # The geocoded stops chain directly, skipping the middle stop's duration.
         assert result.stops[0].arrival_time == START
-        assert result.stops[2].arrival_time == START + timedelta(minutes=60 + 10)
+        # C = A's 60 min dwell + B's 45 min dwell + the 10 min A->C walk.
+        #
+        # B is skipped for ROUTING because it has no coordinates, but the user
+        # still spends 45 minutes there. An earlier version chained the
+        # geocoded stops directly and asserted 60 + 10, which put C at 19:10 --
+        # 45 minutes before the visitor has finished at B. Skipping a stop we
+        # cannot route through must not mean pretending it takes no time.
+        assert result.stops[2].arrival_time == START + timedelta(minutes=60 + 45 + 10)
 
     async def test_first_stop_missing_coordinates_uses_first_geocoded_stop_as_anchor(
         self, monkeypatch
