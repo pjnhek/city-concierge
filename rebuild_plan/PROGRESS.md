@@ -12,7 +12,7 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 | 04 Pipeline backend | ✅ done (**PR #2**, `6afa5d8`) — task 9 stays `[~]`: p50 is the one target not met | 570 tests green. Live smoke: **all 4 checks pass on every run; 2 of 3 targets met** (ttfb 0.24-0.31s ✅, max 3 LLM calls ✅, **p50 6.10-6.45s ❌ vs the 6s target**). The miss is provider drift, proved by re-running the pre-fix commit today: same code, 4.05-4.99s yesterday, 5.60-8.45s today. Three cross-AI review passes, 17 findings, 15 fixed + 2 rejected on evidence | 2026-08-06 |
 | 05 Evals | ✅ done (**PR #3**, `6e609f8`) — task 2 stays `[~]`: the walking-budget gates are the one target not met | 3 layers, **622 tests green** on `main` after the merge. Every gate passes except the two walking-budget checks in layer 2 (**0.769 vs 0.900**), the direct consequence of a product call to report rather than enforce the budget. The evals found **six** phase-04 defects, all confirmed live; the cross-AI review then found **seven** more, four of them in the eval harness itself | 2026-08-06 |
 | 06 Frontend | ✅ done (**PR #4**) — all 7 tasks `[x]` | Vite 8 + React 19 + TS + Tailwind v4. **123 frontend tests + 639 backend tests green** (88 at first ship, +35 from the post-ship hardening pass in the same PR), eslint/tsc/build clean, all 17 e2e eval gates pass, smoke 4/4 with all three targets met. Verified live against the real corpus, including the hard path: 9 caveats, a dropped stop, `narrative_replaced` firing. Map verified live too, on a new browser key: numbered plates, a real Directions walking route, and the no-key printed plate. Cross-AI review: 3 findings, all real, all fixed | 2026-08-06 |
-| 07 Deploy + CI + Terraform | ⏸ **partially delivered (PR #5)** — blocked on 00 (A1 capacity). **Nothing is deployed.** | Done and verified `[x]`: 1 Dockerfile, 3 Caddyfile, 4 frontend build, 7 rate limit, 10 Terraform written. `[~]` on the box: 2 compose, 5 deploy.sh, 6 CI, 8 deployed smoke, 11 terraform import, 12 provision.sh. Task 9 untouched. **678 backend tests (+39) + 123 frontend green**, smoke 4/4 all three targets met (p50 4.88s), 17/17 e2e gates pass, shellcheck + `terraform validate` clean. Verified on a laptop against the real corpus: image builds **aarch64** non-root, `/health` 200 **through Caddy**, SSE **first frame 0.265s / 48 frames over 5.91s** (not buffered), limiter refuses on every path incl. a forged `X-Forwarded-For`. Cross-AI review: see decisions log | 2026-08-06 |
+| 07 Deploy + CI + Terraform | ⏸ **partially delivered (PR #5, `6cc2f0d`)** — blocked on 00 (A1 capacity). **Nothing is deployed.** | Done and verified `[x]`: 1 Dockerfile, 3 Caddyfile, 4 frontend build, 7 rate limit, 10 Terraform written. `[~]` on the box: 2 compose, 5 deploy.sh, 6 CI, 8 deployed smoke, 11 terraform import, 12 provision.sh. Task 9 untouched. **678 backend tests (+39) + 123 frontend green**, smoke 4/4 all three targets met (p50 4.88s), 17/17 e2e gates pass, shellcheck + `terraform validate` clean. Verified on a laptop against the real corpus: image builds **aarch64** non-root, `/health` 200 **through Caddy**, SSE **first frame 0.265s / 48 frames over 5.91s** (not buffered), limiter refuses on every path incl. a forged `X-Forwarded-For`. Cross-AI review: see decisions log | 2026-08-06 |
 
 Statuses: `☐ not started` · `▶ in progress` · `✅ done (PR #N / commit)` · `⏸ blocked: <why>`
 
@@ -135,6 +135,15 @@ uvicorn + curl /health     {"status":"ok","db":"ok"}   HTTP 200
 
 Record any deviation from the plan files here (what changed, why), so later sessions
 don't re-litigate. Keep it to one line per decision.
+
+- 2026-08-07 (phase 07): **Merged as PR #5 (`6cc2f0d`) by the agent at the user's explicit
+  instruction**, the same deliberate one-off deviation from CLAUDE.md's "never auto-merge;
+  the user merges" rule that PR #3 recorded. Noted again rather than treated as settled
+  precedent: the rule exists so a human reviews before the merge, and two instances do not
+  make it the default. Verified on `main` **after** the merge, not before: ruff, mypy (24
+  files), 678 backend tests, no-legacy-deps, tsc, eslint, 123 frontend tests — all green.
+  All four CI jobs passed on the merge commit's PR run. `main` had not moved since the
+  branch was cut, so it was a clean merge commit.
 
 - 2026-08-06 (phase 07): **Cross-AI review (codex, bugs-only, against the phase-07 diff):
   four findings, ALL FOUR real, all fixed, none rejected.** Every one was reproduced before
