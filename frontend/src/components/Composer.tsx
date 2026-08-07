@@ -9,12 +9,23 @@
  */
 
 import { useState, type FormEvent, type KeyboardEvent } from 'react'
+import { useOnline } from '../lib/hooks'
 
 const OPENERS = [
   'Dinner in the Mission, then somewhere quiet for a drink',
   'An art museum this afternoon, then coffee',
   'Cheap vegan dinner near the Haight and dessert after',
 ]
+
+/**
+ * The ask is a sentence, and the longest reasonable one -- a neighbourhood, a
+ * budget, three dietary constraints and a start time -- fits several times
+ * over. The cap exists because a pasted essay costs real model tokens on a
+ * deployment that pays for its own calls, and because the box is small.
+ */
+const MAX_MESSAGE = 1000
+/** Where the count starts being worth showing. Silent until it could matter. */
+const COUNTER_FROM = 800
 
 interface ComposerProps {
   onSend: (message: string) => void
@@ -25,6 +36,8 @@ interface ComposerProps {
 
 export function Composer({ onSend, streaming, showOpeners }: ComposerProps) {
   const [value, setValue] = useState('')
+  const online = useOnline()
+  const atLimit = value.length >= MAX_MESSAGE
 
   const submit = (): void => {
     const message = value.trim()
@@ -76,14 +89,33 @@ export function Composer({ onSend, streaming, showOpeners }: ComposerProps) {
           id="ask"
           rows={2}
           value={value}
+          maxLength={MAX_MESSAGE}
+          aria-describedby="ask-hint"
           onChange={(event) => setValue(event.target.value)}
           onKeyDown={handleKeyDown}
           placeholder="Dinner in the Mission, then a drink nearby…"
           className="w-full resize-none border-2 border-ink-600 bg-ink-900 px-3 py-2 text-[0.92rem] leading-snug text-stock placeholder:text-fade focus:border-cool focus:outline-none"
         />
-        <div className="mt-2 flex items-center justify-between gap-3">
-          <p className="font-ticket text-[0.64rem] uppercase tracking-[0.14em] text-fade">
-            Enter to send
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+          <p
+            id="ask-hint"
+            className="font-ticket text-[0.64rem] uppercase tracking-[0.14em] text-fade"
+          >
+            {/* The stamp says what is true right now, in one line, rather than
+                stacking a hint, a counter and a status on top of each other.
+                Offline outranks the count: a request that cannot leave is not
+                a request that is too long. */}
+            {!online ? (
+              <span className="text-warm">This browser is offline</span>
+            ) : atLimit ? (
+              <span className="text-warm">Limit reached · {MAX_MESSAGE} characters</span>
+            ) : value.length >= COUNTER_FROM ? (
+              <>
+                {value.length} / {MAX_MESSAGE}
+              </>
+            ) : (
+              <>Enter to send · up to {MAX_MESSAGE} characters</>
+            )}
           </p>
           <button
             type="submit"

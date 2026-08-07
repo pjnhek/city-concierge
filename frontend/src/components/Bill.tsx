@@ -25,8 +25,14 @@ interface BillProps {
 
 export function Bill({ state, activeId, onHover, onSelect }: BillProps) {
   const streaming = state.status === 'streaming'
-  // The previous turn's plan, held while the next one is still being written.
-  const superseded = streaming && !state.itineraryReceived && state.stops.length > 0
+  // The previous turn's plan, held while THIS turn has not produced one of its
+  // own. It is not enough to check for a stream in flight: a refinement that
+  // fails or gets stopped leaves the old evening on the panel, and presenting
+  // it at full strength answers the new question with the old answer.
+  const superseded =
+    !state.itineraryReceived &&
+    state.stops.length > 0 &&
+    (streaming || state.status === 'failed' || state.status === 'cancelled')
 
   const slotsOnTheBill = new Set(state.stops.map((stop) => stop.slot))
   // A relaxation for a slot with no stop -- most often a dropped one -- has no
@@ -43,7 +49,11 @@ export function Bill({ state, activeId, onHover, onSelect }: BillProps) {
           Tonight&rsquo;s bill
         </h2>
         {superseded ? (
-          <p className="font-ticket text-[0.64rem] font-bold uppercase tracking-[0.14em] text-soot/70">
+          // A stamp, not a caption. This label is the only thing telling the
+          // reader that the plan under it answers a question they have already
+          // moved past, and at the weight of the stop count it was the quietest
+          // element on the panel doing the loudest job.
+          <p className="shrink-0 border-2 border-soot bg-warm px-1.5 py-0.5 font-ticket text-[0.64rem] font-bold uppercase tracking-[0.14em] text-soot">
             Previous plan
           </p>
         ) : state.stops.length > 0 ? (
@@ -71,7 +81,16 @@ export function Bill({ state, activeId, onHover, onSelect }: BillProps) {
         )}
       </div>
 
-      <SmallPrint caveats={state.caveats} orphanedRelaxations={orphaned} />
+      {/* Dimmed WITH the stops, never on its own. These caveats qualify the
+          plan above them, so leaving the marigold at full strength beside a
+          faded itinerary made the loudest block on the panel look like the
+          answer to the question that just failed. Equal, which is what
+          "never quieter than the itinerary it qualifies" actually asks for. */}
+      <SmallPrint
+        caveats={state.caveats}
+        orphanedRelaxations={orphaned}
+        superseded={superseded}
+      />
     </section>
   )
 }
@@ -90,7 +109,19 @@ function EmptyBill({ state }: { state: StreamState }) {
     return (
       <Placard
         heading="The plan did not finish"
-        body="Nothing was booked and nothing was lost. The detail is under the write-up on the left; asking again is safe."
+        // Not "on the left": on a phone the write-up is above this panel, not
+        // beside it, and a direction that is wrong on the smaller screen is
+        // worse than no direction at all.
+        body="Nothing was booked and nothing was lost. The notice with the write-up says what happened and offers the request again."
+      />
+    )
+  }
+
+  if (state.status === 'cancelled') {
+    return (
+      <Placard
+        heading="Stopped"
+        body="You ended the request before it produced a bill. Nothing was kept from it; ask again whenever you like."
       />
     )
   }

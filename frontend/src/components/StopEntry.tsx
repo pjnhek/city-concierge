@@ -35,20 +35,28 @@ export function StopEntry({ stop, position, relaxations, onHover, onSelect, acti
     <article
       onMouseEnter={() => onHover(stop.place_id)}
       onMouseLeave={() => onHover(null)}
+      // Focus does what hover does. React's focus events bubble, so tabbing to
+      // the venue name or its stub lights the matching pin -- without this the
+      // map/bill connection existed only for people using a mouse.
+      onFocus={() => onHover(stop.place_id)}
+      onBlur={() => onHover(null)}
+      // Not styling: the highlighted stop is a state a test can assert on
+      // without reaching for a colour class.
+      data-active={active ? 'true' : undefined}
       className={
         'paste-on border-b-2 border-soot/25 px-4 py-4 last:border-b-0 sm:px-5 ' +
         (active ? 'bg-stock-shade' : '')
       }
     >
       <div className="flex items-baseline justify-between gap-3">
-        <p className="font-ticket text-[0.68rem] font-bold uppercase tracking-[0.2em] text-soot/70">
+        <p className="min-w-0 font-ticket text-[0.68rem] font-bold uppercase tracking-[0.2em] text-soot/70">
           <span className="mr-2 inline-flex h-5 w-5 items-center justify-center bg-hot text-stock">
             {position + 1}
           </span>
           {BILLING[Math.min(position, BILLING.length - 1)]}
         </p>
         {arrival ? (
-          <p className="font-ticket text-[0.72rem] font-bold uppercase tracking-[0.12em] text-soot">
+          <p className="shrink-0 font-ticket text-[0.72rem] font-bold uppercase tracking-[0.12em] text-soot">
             Doors {arrival}
           </p>
         ) : null}
@@ -58,8 +66,11 @@ export function StopEntry({ stop, position, relaxations, onHover, onSelect, acti
         <button
           type="button"
           onClick={() => onSelect(stop.place_id)}
+          // The corpus is real, so the names are real: some are three words and
+          // some are a restaurant, a hotel and a street in one line. Breaking
+          // inside a word is ugly; a name pushing the panel sideways is worse.
           className={
-            'text-left leading-[1.05] text-soot hover:underline hover:decoration-hot hover:decoration-2 hover:underline-offset-4 ' +
+            'text-left leading-[1.05] break-words text-soot hover:underline hover:decoration-hot hover:decoration-2 hover:underline-offset-4 ' +
             (headliner
               ? 'font-display text-[1.9rem] tracking-tight sm:text-[2.15rem]'
               : 'font-sans text-[1.4rem] font-extrabold tracking-tight')
@@ -70,7 +81,7 @@ export function StopEntry({ stop, position, relaxations, onHover, onSelect, acti
       </h3>
 
       {meta.length > 0 ? (
-        <p className="mt-1 font-ticket text-[0.72rem] uppercase tracking-[0.1em] text-soot/75">
+        <p className="mt-1 font-ticket text-[0.72rem] uppercase tracking-[0.1em] break-words text-soot/75">
           {meta.join('  ·  ')}
         </p>
       ) : null}
@@ -92,10 +103,14 @@ export function StopEntry({ stop, position, relaxations, onHover, onSelect, acti
         </ul>
       ) : null}
 
-      <p className="mt-2 max-w-[52ch] text-[0.88rem] leading-relaxed text-soot/85">{stop.rationale}</p>
+      <p className="mt-2 max-w-[52ch] text-[0.88rem] leading-relaxed break-words text-soot/85">
+        {stop.rationale}
+      </p>
 
       {stop.address ? (
-        <p className="mt-1 font-ticket text-[0.7rem] leading-snug text-soot/70">{stop.address}</p>
+        <p className="mt-1 font-ticket text-[0.7rem] leading-snug break-words text-soot/70">
+          {stop.address}
+        </p>
       ) : null}
 
       {stop.booking_url ? (

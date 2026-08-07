@@ -21,9 +21,11 @@ interface SmallPrintProps {
   caveats: string[]
   /** Only the ones with no stop to sit beside; the rest are badged on the stop. */
   orphanedRelaxations: Relaxation[]
+  /** The plan these qualify is the previous turn's. They fade with it, together. */
+  superseded?: boolean
 }
 
-export function SmallPrint({ caveats, orphanedRelaxations }: SmallPrintProps) {
+export function SmallPrint({ caveats, orphanedRelaxations, superseded = false }: SmallPrintProps) {
   if (caveats.length === 0 && orphanedRelaxations.length === 0) return null
 
   return (
@@ -34,7 +36,10 @@ export function SmallPrint({ caveats, orphanedRelaxations }: SmallPrintProps) {
     // three of seven is told there are seven.
     <section
       aria-label="Small print"
-      className="flex shrink-0 flex-col border-t-4 border-soot bg-warm px-4 py-4 sm:px-5 lg:max-h-[45%]"
+      className={
+        'flex shrink-0 flex-col border-t-4 border-soot bg-warm px-4 py-4 sm:px-5 lg:max-h-[45%] ' +
+        (superseded ? 'opacity-55' : '')
+      }
     >
       <div className="flex shrink-0 items-baseline justify-between gap-3">
         <h2 className="font-ticket text-[0.72rem] font-bold uppercase tracking-[0.24em] text-soot">
@@ -69,7 +74,10 @@ export function SmallPrint({ caveats, orphanedRelaxations }: SmallPrintProps) {
               <span aria-hidden="true" className="font-ticket font-bold">
                 ·
               </span>
-              <span className="max-w-[54ch]">{caveat}</span>
+              {/* Caveat prose is written by the model around real place names
+                  and addresses. It is never truncated here, so it has to be
+                  able to break rather than push the panel sideways. */}
+              <span className="max-w-[54ch] break-words">{caveat}</span>
             </li>
           ))}
         </ul>

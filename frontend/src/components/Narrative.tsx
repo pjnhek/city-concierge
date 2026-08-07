@@ -24,8 +24,8 @@ export function Narrative({ request, narrative, replaced, streaming, past }: Nar
     <div className="flex flex-col gap-6 px-5 py-5 sm:px-7">
       {past.map((turn, index) => (
         <article key={`${turn.request}-${index}`} className="opacity-45">
-          <RequestLine text={turn.request} />
-          <p className="mt-1.5 max-w-[62ch] text-[0.9rem] leading-relaxed text-stock-shade">
+          <RequestLine text={turn.request} clamp />
+          <p className="mt-1.5 max-w-[62ch] text-[0.9rem] leading-relaxed break-words text-stock-shade">
             {turn.narrative}
           </p>
         </article>
@@ -52,7 +52,7 @@ export function Narrative({ request, narrative, replaced, streaming, past }: Nar
             // Not aria-live: the narrative arrives token by token and a live
             // region here would read it out one fragment at a time. The
             // settled text is announced once, from App, when the turn ends.
-            <p className="mt-3 max-w-[62ch] text-[0.98rem] leading-relaxed text-stock">
+            <p className="mt-3 max-w-[62ch] text-[0.98rem] leading-relaxed break-words text-stock">
               {narrative}
               {streaming ? (
                 <span
@@ -68,9 +68,22 @@ export function Narrative({ request, narrative, replaced, streaming, past }: Nar
   )
 }
 
-function RequestLine({ text }: { text: string }) {
+/**
+ * The echo of what was typed. It is the one string on the page the product did
+ * not write, so it is also the one that can be a thousand characters of pasted
+ * text: it breaks rather than overflows, and an archived turn is clamped to
+ * three lines with the full text on its title, because a dimmed record of an
+ * earlier question should not push the current answer off the screen.
+ */
+function RequestLine({ text, clamp = false }: { text: string; clamp?: boolean }) {
   return (
-    <p className="font-ticket text-[0.68rem] font-bold uppercase tracking-[0.18em] text-cool">
+    <p
+      title={clamp ? text : undefined}
+      className={
+        'font-ticket text-[0.68rem] font-bold uppercase tracking-[0.18em] break-words text-cool ' +
+        (clamp ? 'line-clamp-3' : '')
+      }
+    >
       <span className="text-fade">Asked for </span>
       {text}
     </p>

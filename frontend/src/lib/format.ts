@@ -112,6 +112,22 @@ function to12Hour(hour: number, minute: number): string | null {
   return `${display}:${String(minute).padStart(2, '0')} ${suffix}`
 }
 
+/**
+ * "3:41", or "1:04:00" once there is an hour on the clock.
+ *
+ * Ceiling rather than floor: a wait of 400ms is "1", not "0", because a
+ * countdown that sits on zero while the button is still disabled reads as a
+ * stuck interface.
+ */
+export function formatCountdown(msRemaining: number): string {
+  const total = Math.max(0, Math.ceil(msRemaining / 1000))
+  const seconds = String(total % 60).padStart(2, '0')
+  const minutes = Math.floor(total / 60) % 60
+  const hours = Math.floor(total / 3600)
+  if (hours > 0) return `${hours}:${String(minutes).padStart(2, '0')}:${seconds}`
+  return `${minutes}:${seconds}`
+}
+
 const PRICE_LABELS = ['Free', '$', '$$', '$$$', '$$$$'] as const
 
 /**

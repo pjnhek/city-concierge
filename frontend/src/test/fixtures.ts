@@ -125,3 +125,17 @@ export const MID_STREAM_ERROR: string = [
   frame('phase', { phase: 'retrieving' }),
   frame('error', { detail: 'connection to server at "127.0.0.1", port 5435 failed' }),
 ].join('')
+
+/**
+ * The same failure, but after the composer had already written half a sentence.
+ * The worst shape a failed turn takes: there is real prose on screen describing
+ * an evening that will never be finished, and it must not outlive its turn.
+ */
+export const MID_STREAM_ERROR_WITH_PROSE: string = [
+  frame('phase', { phase: 'parsing' }),
+  frame('phase', { phase: 'composing' }),
+  // Deliberately not a prefix of any other fixture's prose: this exact string is
+  // asserted absent later, and a shared opening would match the wrong turn.
+  frame('delta', { text: 'Opening at Zuni Cafe, then heading north for' }),
+  frame('error', { detail: 'connection to server at "127.0.0.1", port 5435 failed' }),
+].join('')

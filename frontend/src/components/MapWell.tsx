@@ -14,7 +14,14 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { APIProvider, AdvancedMarker, Map, useMap } from '@vis.gl/react-google-maps'
+import {
+  APILoadingStatus,
+  APIProvider,
+  AdvancedMarker,
+  Map,
+  useApiLoadingStatus,
+  useMap,
+} from '@vis.gl/react-google-maps'
 import { MapPlate } from './MapPlate'
 import { RouteInk, type RouteSummary } from './RouteInk'
 import { selectCandidatePins, selectRoutableStops, type StreamState } from '../state/streamReducer'
@@ -32,6 +39,29 @@ interface MapWellProps {
 }
 
 export function MapWell({ state, activeId, onSelect }: MapWellProps) {
+  const apiKey = mapsApiKey()
+  if (!apiKey) return <MapPlate stops={state.stops} reason="missing-key" />
+
+  return (
+    <APIProvider apiKey={apiKey}>
+      <MapOrPlate state={state} activeId={activeId} onSelect={onSelect} />
+    </APIProvider>
+  )
+}
+
+/**
+ * A configured key is not a working one.
+ *
+ * A browser key is restricted by referrer, so the script loads and then
+ * refuses the moment the app answers on a hostname the key has never heard of
+ * -- which is exactly what a first deploy is. Left unhandled that is a silent
+ * empty well where the route should be. The printed plate already carries
+ * everything the map would have, so the failure degrades to it rather than to
+ * a blank rectangle.
+ */
+function MapOrPlate({ state, activeId, onSelect }: MapWellProps) {
+  const status = useApiLoadingStatus()
+
   const stops = useMemo(() => selectRoutableStops(state), [state])
   const candidates = useMemo(
     () =>
@@ -42,14 +72,13 @@ export function MapWell({ state, activeId, onSelect }: MapWellProps) {
     [state],
   )
 
-  const apiKey = mapsApiKey()
-  if (!apiKey) return <MapPlate stops={state.stops} />
+  if (status === APILoadingStatus.FAILED || status === APILoadingStatus.AUTH_FAILURE) {
+    return <MapPlate stops={state.stops} reason="load-failed" />
+  }
 
   return (
     <section aria-label="Map" className="relative min-h-[20rem] bg-ink-800">
-      <APIProvider apiKey={apiKey}>
-        <Plotted stops={stops} candidates={candidates} activeId={activeId} onSelect={onSelect} />
-      </APIProvider>
+      <Plotted stops={stops} candidates={candidates} activeId={activeId} onSelect={onSelect} />
     </section>
   )
 }

@@ -12,6 +12,10 @@ Primary: a hiring engineer or technical reviewer, on a laptop, watching one or t
 queries get typed. Their job is to judge whether the system is real, and their read
 lasts a couple of minutes. Confirmed by the user, 2026-08-06.
 
+The laptop is the scene that gets designed for. A phone must not break and must stay
+usable, but it is not a first-class target and does not get equal design investment
+(confirmed 2026-08-06).
+
 Secondary, and genuinely served rather than simulated: a person planning an evening
 in San Francisco. Every affordance must actually work (real corpus, real bookings,
 real routing), because a demo that only survives a scripted path is the thing the
@@ -59,6 +63,20 @@ itinerary). The event sequence, in order:
 on the next turn: the server reads `stops[].arrival_time` off it to hold the plan's
 start time across a refinement.
 
+**How a reviewer reaches it** (confirmed 2026-08-06). One Oracle A1 box serves
+everything: Caddy terminates TLS and serves the built frontend, FastAPI runs behind
+it, Postgres is bound to localhost. Frontend and API are same-origin, so CORS never
+enters the picture.
+
+No domain will be purchased. Oracle's free tier assigns no public hostname to a
+compute instance (`*.oraclevcn.com` resolves inside the VCN only), so the public name
+comes from a free provider: DuckDNS, or `<public-ip>.sslip.io`. Either gets a valid
+Let's Encrypt certificate over HTTP-01. Which one is phase 07's call; DuckDNS is the
+better of the two, because a name survives the instance changing its IP.
+
+The consequence that binds design: the address bar will read as hobby infrastructure.
+The surface has to earn its credibility on its own and cannot borrow any from the URL.
+
 ## Capabilities and Constraints
 
 - Corpus: 5,855 real San Francisco places with embeddings, Postgres 18 + pgvector.
@@ -72,6 +90,12 @@ start time across a refinement.
   are haversine estimates. The map's own Directions render is a separate browser-side
   key (`VITE_GOOGLE_MAPS_API_KEY`).
 - No LLM agent loop, no model registry: two model calls (three at most) per request.
+- The public deployment is **rate-limited to a bounded spend** (confirmed 2026-08-06).
+  Every turn spends the owner's OpenAI key, and anyone holding the URL can spend it.
+  A visitor who hits the cap must get a designed, specific answer that says so, in the
+  product's own voice. It is a state the system chose, not a failure, so it is never
+  rendered as a generic error. Whether the limit is per IP, per day, or both is
+  phase 07's call and is not yet decided.
 
 ## Brand Commitments
 

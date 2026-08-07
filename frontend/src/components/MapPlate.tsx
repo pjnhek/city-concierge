@@ -1,11 +1,17 @@
 /**
- * The map region with no Google Maps key configured.
+ * The map region when there is no map.
  *
  * Deliberately not a disabled state or an error. It prints the same
  * information the map would have carried -- the stops in billing order, their
- * coordinates, the straight-line distance between them -- and names the one
- * variable that would turn it back into a map. Everything else on the page
- * keeps working, because the key is a rendering detail and the plan is not.
+ * coordinates, the straight-line distance between them -- and names what would
+ * turn it back into a map. Everything else on the page keeps working, because
+ * the tiles are a rendering detail and the plan is not.
+ *
+ * Two ways to get here, and they need different words. No key configured is a
+ * local development state. Google's script loading and then refusing is a
+ * DEPLOYED state: a browser key is restricted by referrer, and the day this
+ * app answers on a new hostname is the day that restriction stops matching.
+ * Both print the plate; only one of them is something to go and fix.
  */
 
 import { formatArrival } from '../lib/format'
@@ -32,7 +38,9 @@ function straightLineMeters(a: PlaceCard, b: PlaceCard): number | null {
   return 2 * EARTH_RADIUS_M * Math.asin(Math.min(1, Math.sqrt(h)))
 }
 
-export function MapPlate({ stops }: { stops: PlaceCard[] }) {
+export type PlateReason = 'missing-key' | 'load-failed'
+
+export function MapPlate({ stops, reason }: { stops: PlaceCard[]; reason: PlateReason }) {
   return (
     // Flows from the top rather than justifying to both ends: on a tall
     // viewport `justify-between` stranded the notice at the ceiling and the
@@ -45,11 +53,26 @@ export function MapPlate({ stops }: { stops: PlaceCard[] }) {
         <h2 className="font-ticket text-[0.7rem] font-bold uppercase tracking-[0.22em] text-warm">
           Printed plate
         </h2>
-        <p className="mt-2 max-w-[46ch] text-[0.86rem] leading-relaxed text-stock-shade">
-          No Google Maps key is configured, so the route is set in type rather than drawn.
-          The plan itself is unaffected.
-        </p>
-        <p className="mt-2 font-ticket text-[0.72rem] text-cool">VITE_GOOGLE_MAPS_API_KEY</p>
+        {reason === 'missing-key' ? (
+          <>
+            <p className="mt-2 max-w-[46ch] text-[0.86rem] leading-relaxed text-stock-shade">
+              No Google Maps key is configured, so the route is set in type rather than drawn.
+              The plan itself is unaffected.
+            </p>
+            <p className="mt-2 font-ticket text-[0.72rem] text-cool">VITE_GOOGLE_MAPS_API_KEY</p>
+          </>
+        ) : (
+          <>
+            <p className="mt-2 max-w-[46ch] text-[0.86rem] leading-relaxed text-stock-shade">
+              Google Maps did not load, so the route is set in type rather than drawn. The
+              plan itself is unaffected.
+            </p>
+            <p className="mt-2 max-w-[46ch] font-ticket text-[0.72rem] leading-relaxed text-fade">
+              A browser key restricted to another domain does this, and so does a blocked
+              script.
+            </p>
+          </>
+        )}
       </div>
 
       {stops.length > 0 ? (
@@ -65,15 +88,15 @@ export function MapPlate({ stops }: { stops: PlaceCard[] }) {
                     {Math.round(gap)} m as the crow flies
                   </p>
                 ) : null}
-                <div className="flex items-baseline gap-3">
+                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
                   <span className="flex h-5 w-5 shrink-0 items-center justify-center bg-hot font-ticket text-[0.7rem] font-bold text-stock">
                     {index + 1}
                   </span>
-                  <span className="font-sans text-[0.95rem] font-extrabold tracking-tight text-stock">
+                  <span className="min-w-0 font-sans text-[0.95rem] font-extrabold tracking-tight break-words text-stock">
                     {stop.name}
                   </span>
                   {arrival ? (
-                    <span className="font-ticket text-[0.7rem] uppercase tracking-[0.1em] text-stock-shade">
+                    <span className="shrink-0 font-ticket text-[0.7rem] uppercase tracking-[0.1em] text-stock-shade">
                       {arrival}
                     </span>
                   ) : null}

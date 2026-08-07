@@ -106,8 +106,53 @@ export interface DoneEvent {
   relaxations: Relaxation[]
 }
 
+/**
+ * How a turn ended badly, as the CLIENT reads it.
+ *
+ * Only `pipeline` comes from the server: it arrives as an in-band `error`
+ * frame, because by the time one can happen the response is already 200 and
+ * the status line is long gone. Every other kind is synthesized here from the
+ * transport.
+ *
+ * This is an enum rather than a string because the RECOVERY differs. Retrying
+ * an over-capacity request immediately is wrong, retrying a dropped connection
+ * immediately is right, and retrying while the browser is offline cannot work
+ * at all. A single "something went wrong" collapses three different next
+ * actions into one shrug.
+ */
+export type FailureKind =
+  /** The pipeline raised. The server's own words are in `detail`. */
+  | 'pipeline'
+  /** 429. A house policy the deployment chose, not a fault. */
+  | 'rate_limited'
+  /** This browser has no network at all. */
+  | 'offline'
+  /** The request never reached the server, or the connection dropped mid-stream. */
+  | 'unreachable'
+  /** The stream went silent for longer than the client is willing to wait. */
+  | 'timeout'
+  /** 4xx. The server understood the request and refused it. */
+  | 'rejected'
+  /** 5xx, or a 200 with nothing in it. */
+  | 'server'
+  /** The stream ended without `done` or `error`. Half a plan is not a plan. */
+  | 'truncated'
+
 export interface ErrorEvent {
+  /**
+   * The raw cause, never paraphrased: the server's message, the exception's
+   * text, or the status line. The UI writes its own sentence from `kind` and
+   * shows this underneath as evidence, because "something went wrong" removes
+   * the one detail that makes a failure fixable.
+   */
   detail: string
+  /**
+   * Absent on an in-band server frame -- the server sends only `detail` -- and
+   * read as `pipeline` when missing.
+   */
+  kind?: FailureKind
+  /** Epoch ms, from `Retry-After` on a 429. Absent when the server did not say. */
+  retryAt?: number
 }
 
 /**

@@ -35,10 +35,11 @@ import { Marquee } from './components/Marquee'
 import { Masthead } from './components/Masthead'
 import { MapWell } from './components/MapWell'
 import { Narrative } from './components/Narrative'
+import { Notice } from './components/Notice'
 import { useChatTurn } from './state/useChatTurn'
 
 export default function App() {
-  const { state, request, past, send } = useChatTurn()
+  const { state, request, past, send, retry, cancel } = useChatTurn()
   const [activeId, setActiveId] = useState<string | null>(null)
   const narrativeRef = useRef<HTMLDivElement>(null)
 
@@ -54,6 +55,17 @@ export default function App() {
     if (atBottom) rail.scrollTop = rail.scrollHeight
   }, [state.narrative, streaming])
 
+  // A notice arrives at the foot of the rail, which after two or three turns is
+  // below the fold -- and the recovery lives inside it. The streaming scroll
+  // above cannot cover this: the turn is over by the time the notice exists.
+  // Unconditional, unlike that one, because a failure is worth interrupting a
+  // read for and there is nothing further down to lose your place in.
+  useEffect(() => {
+    if (!state.failure) return
+    const rail = narrativeRef.current
+    if (rail) rail.scrollTop = rail.scrollHeight
+  }, [state.failure])
+
   const handleSelect = useCallback((placeId: string) => {
     setActiveId((current) => (current === placeId ? null : placeId))
   }, [])
@@ -67,7 +79,13 @@ export default function App() {
           aria-label="Conversation"
           className="flex min-h-0 flex-col border-b-2 border-ink-700 lg:border-b-0 lg:border-r-2"
         >
-          <Marquee phase={state.phase} candidates={state.candidates} streaming={streaming} />
+          <Marquee
+            phase={state.phase}
+            candidates={state.candidates}
+            status={state.status}
+            stopCount={state.stops.length}
+            onStop={cancel}
+          />
 
           <div ref={narrativeRef} className="lg:min-h-0 lg:flex-1 lg:overflow-y-auto">
             {request ? (
@@ -82,19 +100,10 @@ export default function App() {
               <Opening />
             )}
 
-            {state.error ? (
-              <div className="mx-5 mb-5 border-2 border-hot bg-ink-800 px-3 py-3 sm:mx-7" role="alert">
-                <p className="font-ticket text-[0.68rem] font-bold uppercase tracking-[0.16em] text-hot">
-                  The plan stopped early
-                </p>
-                {/* The server's own words. Paraphrasing a database error into
-                    "something went wrong" removes the one detail that makes it
-                    fixable. */}
-                <p className="mt-1.5 max-w-[54ch] text-[0.86rem] leading-snug text-stock-shade">
-                  {state.error}
-                </p>
-              </div>
-            ) : null}
+            {/* The failure surface. Written from the kind, because a house
+                that is full, a box that is down and a request that was refused
+                need three different sentences and three different next moves. */}
+            {state.failure ? <Notice failure={state.failure} onRetry={retry} /> : null}
           </div>
 
           {/* One announcement per settled turn. The narrative itself is not a

@@ -15,10 +15,26 @@
 import type {
   CandidatePlace,
   ChatEvent,
+  FailureKind,
   PipelinePhase,
   PlaceCard,
   Relaxation,
 } from '../api/types'
+
+/**
+ * A turn that ended badly, as the UI needs it.
+ *
+ * `detail` is kept verbatim beside `kind` rather than folded into a sentence.
+ * The kind decides what the page SAYS and what it offers next; the detail is
+ * the evidence printed underneath it, and paraphrasing it away removes the one
+ * thing that makes a failure fixable.
+ */
+export interface Failure {
+  kind: FailureKind
+  detail: string
+  /** Epoch ms. Only ever set on `rate_limited`, and only when the server said. */
+  retryAt?: number
+}
 
 export interface CandidateSlot {
   slot: number
@@ -27,7 +43,13 @@ export interface CandidateSlot {
 }
 
 export interface StreamState {
-  status: 'idle' | 'streaming' | 'settled' | 'failed'
+  /**
+   * `cancelled` is terminal and is NOT a failure: the user stopped the turn, so
+   * there is nothing to apologise for and nothing to retry automatically. It is
+   * separate from `settled` because a stopped turn has no answer, and separate
+   * from `failed` because nothing went wrong.
+   */
+  status: 'idle' | 'streaming' | 'settled' | 'failed' | 'cancelled'
   phase: PipelinePhase | null
   candidates: CandidateSlot[]
   narrative: string
@@ -46,10 +68,13 @@ export interface StreamState {
   unresolvedChecks: string[]
   /** Opaque. Posted back verbatim on the next turn. */
   conversationState: unknown
-  error: string | null
+  failure: Failure | null
 }
 
-export type StreamAction = { kind: 'submit' } | { kind: 'event'; event: ChatEvent }
+export type StreamAction =
+  | { kind: 'submit' }
+  | { kind: 'cancel' }
+  | { kind: 'event'; event: ChatEvent }
 
 export const emptyStreamState: StreamState = {
   status: 'idle',
@@ -63,7 +88,7 @@ export const emptyStreamState: StreamState = {
   relaxations: [],
   unresolvedChecks: [],
   conversationState: null,
-  error: null,
+  failure: null,
 }
 
 export function streamReducer(state: StreamState, action: StreamAction): StreamState {
@@ -76,11 +101,19 @@ export function streamReducer(state: StreamState, action: StreamAction): StreamS
       narrative: '',
       narrativeReplaced: false,
       itineraryReceived: false,
-      error: null,
+      failure: null,
       // stops, caveats, relaxations and conversationState survive on purpose.
       // A refinement turn should not blank the map and the plan for five
       // seconds; the previous answer stays until a new one replaces it.
     }
+  }
+
+  if (action.kind === 'cancel') {
+    // Only a turn in flight can be stopped. Without this guard a stray cancel
+    // -- an unmount racing a settled turn -- would retitle a finished answer as
+    // a stopped one.
+    if (state.status !== 'streaming') return state
+    return { ...state, status: 'cancelled' }
   }
 
   const { event } = action
@@ -135,7 +168,18 @@ export function streamReducer(state: StreamState, action: StreamAction): StreamS
       // Whatever is already drawn stays drawn. A pipeline that failed during
       // routing has still shown the user a real narrative and real pins, and
       // wiping them to display a message loses more than it explains.
-      return { ...state, status: 'failed', error: event.data.detail }
+      return {
+        ...state,
+        status: 'failed',
+        failure: {
+          // The server frame carries only `detail`. A missing kind therefore
+          // means the pipeline itself raised, which is the one failure the
+          // server is in a position to name.
+          kind: event.data.kind ?? 'pipeline',
+          detail: event.data.detail,
+          ...(event.data.retryAt === undefined ? {} : { retryAt: event.data.retryAt }),
+        },
+      }
 
     case 'unknown':
       // An event this build has never heard of. Ignoring it keeps an additive

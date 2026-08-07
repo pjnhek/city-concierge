@@ -49,14 +49,14 @@ describe('streamReducer', () => {
       ...emptyStreamState,
       narrative: 'old prose',
       candidates: [{ slot: 0, places: [{ place_id: 'x'.repeat(24), name: 'Old' }] }],
-      error: 'a previous failure',
+      failure: { kind: 'pipeline', detail: 'a previous failure' },
       phase: 'routing',
     }
     const next = submitted(previous)
     expect(next.status).toBe('streaming')
     expect(next.narrative).toBe('')
     expect(next.candidates).toEqual([])
-    expect(next.error).toBeNull()
+    expect(next.failure).toBeNull()
     expect(next.phase).toBeNull()
   })
 
@@ -166,13 +166,50 @@ describe('streamReducer', () => {
     let state = submitted({ ...emptyStreamState, stops: [KIN_KHAO] })
     state = on(state, { type: 'error', data: { detail: 'database is down' } })
     expect(state.status).toBe('failed')
-    expect(state.error).toBe('database is down')
+    expect(state.failure?.detail).toBe('database is down')
     expect(state.stops).toEqual([KIN_KHAO])
+  })
+
+  // The server frame carries only `detail`. Reading a missing kind as anything
+  // other than the pipeline would put the wrong sentence and the wrong next
+  // move in front of a real backend failure.
+  it('reads a server error frame with no kind as a pipeline failure', () => {
+    const state = on(submitted(), { type: 'error', data: { detail: 'boom' } })
+    expect(state.failure?.kind).toBe('pipeline')
+  })
+
+  it('keeps the client classification and the retry instant when there is one', () => {
+    const retryAt = 1_760_000_000_000
+    const state = on(submitted(), {
+      type: 'error',
+      data: { detail: '429 Too Many Requests', kind: 'rate_limited', retryAt },
+    })
+    expect(state.failure).toEqual({
+      kind: 'rate_limited',
+      detail: '429 Too Many Requests',
+      retryAt,
+    })
   })
 
   it('ignores an event it does not recognise', () => {
     const before = submitted()
     expect(on(before, { type: 'unknown', event: 'weather', data: {} })).toBe(before)
+  })
+
+  // A stopped turn is terminal but it is not a failure: there is nothing to
+  // apologise for and nothing to retry on the user's behalf.
+  it('cancels a turn in flight without recording a failure', () => {
+    const state = streamReducer(submitted({ ...emptyStreamState, stops: [KIN_KHAO] }), {
+      kind: 'cancel',
+    })
+    expect(state.status).toBe('cancelled')
+    expect(state.failure).toBeNull()
+    expect(state.stops).toEqual([KIN_KHAO])
+  })
+
+  it('refuses to cancel a turn that already finished', () => {
+    const settled: StreamState = { ...emptyStreamState, status: 'settled', stops: [KIN_KHAO] }
+    expect(streamReducer(settled, { kind: 'cancel' })).toBe(settled)
   })
 })
 
@@ -188,21 +225,22 @@ describe('streamReducer over a real stream', () => {
     expect(state.narrative).not.toContain('Bi-Rite')
     expect(state.caveats).toHaveLength(3)
     expect(state.relaxations.map((r) => r.step)).toEqual(['radius', 'slot_dropped'])
-    expect(state.error).toBeNull()
+    expect(state.failure).toBeNull()
   })
 
   it('renders an empty itinerary as a settled answer, not a failure', async () => {
     const state = await replay(EMPTY_ITINERARY_STREAM)
     expect(state.status).toBe('settled')
     expect(state.stops).toEqual([])
-    expect(state.error).toBeNull()
+    expect(state.failure).toBeNull()
     expect(state.caveats).toHaveLength(1)
   })
 
   it('surfaces a mid-stream pipeline error', async () => {
     const state = await replay(MID_STREAM_ERROR)
     expect(state.status).toBe('failed')
-    expect(state.error).toContain('port 5435')
+    expect(state.failure?.kind).toBe('pipeline')
+    expect(state.failure?.detail).toContain('port 5435')
   })
 
   it('replaces the itinerary across a refinement turn', async () => {

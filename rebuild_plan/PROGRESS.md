@@ -11,7 +11,7 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 | 03 Repo scaffold | ✅ done (**PR #1**, `0ab32d5`) + 03b closed out | all 6 tasks verified. 03b ran the cleanup SQL, `stamp head`, the e2e pair and `/health` against a real restored DB, and proved the two schema paths converge | 2026-08-05 |
 | 04 Pipeline backend | ✅ done (**PR #2**, `6afa5d8`) — task 9 stays `[~]`: p50 is the one target not met | 570 tests green. Live smoke: **all 4 checks pass on every run; 2 of 3 targets met** (ttfb 0.24-0.31s ✅, max 3 LLM calls ✅, **p50 6.10-6.45s ❌ vs the 6s target**). The miss is provider drift, proved by re-running the pre-fix commit today: same code, 4.05-4.99s yesterday, 5.60-8.45s today. Three cross-AI review passes, 17 findings, 15 fixed + 2 rejected on evidence | 2026-08-06 |
 | 05 Evals | ✅ done (**PR #3**, `6e609f8`) — task 2 stays `[~]`: the walking-budget gates are the one target not met | 3 layers, **622 tests green** on `main` after the merge. Every gate passes except the two walking-budget checks in layer 2 (**0.769 vs 0.900**), the direct consequence of a product call to report rather than enforce the budget. The evals found **six** phase-04 defects, all confirmed live; the cross-AI review then found **seven** more, four of them in the eval harness itself | 2026-08-06 |
-| 06 Frontend | ✅ done (**PR #4**) — all 7 tasks `[x]` | Vite 8 + React 19 + TS + Tailwind v4. **88 frontend tests + 639 backend tests green**, eslint/tsc/build clean, all 17 e2e eval gates pass, smoke 4/4 with all three targets met. Verified live against the real corpus, including the hard path: 9 caveats, a dropped stop, `narrative_replaced` firing. Map verified live too, on a new browser key: numbered plates, a real Directions walking route, and the no-key printed plate. Cross-AI review: 3 findings, all real, all fixed | 2026-08-06 |
+| 06 Frontend | ✅ done (**PR #4**) — all 7 tasks `[x]` | Vite 8 + React 19 + TS + Tailwind v4. **123 frontend tests + 639 backend tests green** (88 at first ship, +35 from the post-ship hardening pass in the same PR), eslint/tsc/build clean, all 17 e2e eval gates pass, smoke 4/4 with all three targets met. Verified live against the real corpus, including the hard path: 9 caveats, a dropped stop, `narrative_replaced` firing. Map verified live too, on a new browser key: numbered plates, a real Directions walking route, and the no-key printed plate. Cross-AI review: 3 findings, all real, all fixed | 2026-08-06 |
 | 07 Deploy + CI + Terraform | ☐ not started | | |
 
 Statuses: `☐ not started` · `▶ in progress` · `✅ done (PR #N / commit)` · `⏸ blocked: <why>`
@@ -106,6 +106,33 @@ uvicorn + curl /health     {"status":"ok","db":"ok"}   HTTP 200
 
 Record any deviation from the plan files here (what changed, why), so later sessions
 don't re-litigate. Keep it to one line per decision.
+
+- 2026-08-06 (post-phase-06 hardening, same branch): **The client now has a failure
+  TAXONOMY instead of one error string, and phase 07 owes it a 429.** Every transport
+  failure used to reach the page as the raw exception text under one heading, so "Failed
+  to fetch" was the whole answer to an offline browser. `app/api/types.ts` gains
+  `FailureKind` (`pipeline | rate_limited | offline | unreachable | timeout | rejected |
+  server | truncated`); `chat.ts` classifies, reads `Retry-After` into an absolute instant,
+  and lifts the messages out of a FastAPI 422 list that used to render as raw JSON on
+  screen. The kind decides the sentence and the next move, never the evidence: the raw
+  cause is still printed under every notice. **Phase 07 task 7 records the wire contract
+  the client already implements** (429 + optional `Retry-After` + `{"detail": ...}`), so
+  the limiter lands in the shape the house notice expects rather than in the fault
+  register. Three more defects fixed in the same pass, all reachable today: a failed or
+  stopped refinement left the PREVIOUS turn's plan on the bill at full strength, presented
+  as the answer to the question that just failed; the stage strip stayed lit in the
+  in-flight ink after a turn died; and a stream that went silent had no timeout at all, so
+  a wedged worker meant a marquee pulsing forever (45s idle watchdog, plus a Stop control,
+  which also gives `useChatTurn.cancel` its first caller). Also: the map now falls back to
+  the printed plate on `AUTH_FAILURE`, which is exactly what a referrer-locked browser key
+  does the first time the app answers on the deployed hostname. Frontend tests 88 → 123.
+  **Three more found only by looking at it**, once the new states were on screen: the small
+  print stayed at full marigold beside a plan marked "previous", so the loudest block on the
+  panel read as current while the itinerary it qualifies was faded (they now fade together,
+  which is what "never quieter than the itinerary it qualifies" actually asks for); the
+  "previous plan" label was the quietest element on the panel doing the loudest job, and is
+  now a stamp; and after two or three turns the notice landed below the fold with the retry
+  button clipped by the composer, so a failure now scrolls its own notice into view.
 
 - 2026-08-06 (phase 06): **Google Maps billing is the reason v1's map is also dead, and it is a
   phase-07 trap.** All three existing browser keys live in GCP project `mlops-491820`, which had

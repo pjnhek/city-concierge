@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   bookingLabel,
   formatArrival,
+  formatCountdown,
   formatDay,
   formatPrice,
   formatRating,
@@ -130,6 +131,22 @@ describe('phaseLabel', () => {
     expect(phaseLabel('composing')).toBe('Building the bill')
     expect(phaseLabel('validating')).toBe('Checking it over')
     expect(phaseLabel('routing')).toBe('Timing the walk')
+  })
+})
+
+describe('formatCountdown', () => {
+  it('reads as a clock, and grows an hours field when it needs one', () => {
+    expect(formatCountdown(120_000)).toBe('2:00')
+    expect(formatCountdown(7_000)).toBe('0:07')
+    expect(formatCountdown(3_600_000)).toBe('1:00:00')
+  })
+
+  // A countdown sitting on 0:00 beside a control that is still disabled reads
+  // as a stuck interface, so a fraction of a second counts as a second.
+  it('rounds up, and never counts past zero', () => {
+    expect(formatCountdown(400)).toBe('0:01')
+    expect(formatCountdown(0)).toBe('0:00')
+    expect(formatCountdown(-5_000)).toBe('0:00')
   })
 })
 

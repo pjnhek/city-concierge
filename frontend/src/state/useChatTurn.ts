@@ -23,6 +23,12 @@ export interface ChatTurn {
   request: string
   past: ArchivedTurn[]
   send: (message: string) => void
+  /**
+   * Ask the same question again after a failure. Not `send(request)`: that
+   * would file the half-streamed prose of the failed attempt in the archive
+   * and print the same question twice in the rail.
+   */
+  retry: () => void
   cancel: () => void
 }
 
@@ -53,6 +59,10 @@ export function useChatTurn(options: StreamChatOptions = {}): ChatTurn {
   const cancel = useCallback(() => {
     abortRef.current?.abort()
     abortRef.current = null
+    // `streamChat` stays silent on an abort, by design -- a cancel is not a
+    // failure and must not arrive as an error event. So the terminal state has
+    // to be set here, or the marquee pulses on a turn that is already dead.
+    dispatch({ kind: 'cancel' })
   }, [])
 
   // A stream left running after the component goes away holds a pooled
@@ -60,11 +70,8 @@ export function useChatTurn(options: StreamChatOptions = {}): ChatTurn {
   // exactly what `/chat`'s own disconnect handling exists to release.
   useEffect(() => () => abortRef.current?.abort(), [])
 
-  const send = useCallback(
-    (message: string) => {
-      const trimmed = message.trim()
-      if (!trimmed) return
-
+  const run = useCallback(
+    (message: string, archive: boolean) => {
       // A second question while the first is still streaming cancels the
       // first. Queueing would answer a question the user has moved on from,
       // and disabling the box makes the app feel stuck during the four
@@ -74,16 +81,24 @@ export function useChatTurn(options: StreamChatOptions = {}): ChatTurn {
       abortRef.current = controller
 
       const previous = stateRef.current
-      if (requestRef.current && previous.narrative) {
-        setPast((archive) => [...archive, { request: requestRef.current, narrative: previous.narrative }])
+      // Only an answered turn becomes a past turn. The half-written prose of a
+      // turn that failed, or that was stopped, or that is being typed over
+      // mid-stream, is a fragment of something that was never true -- and the
+      // archive presents its entries as what the system said.
+      if (archive && requestRef.current && previous.narrative && previous.status === 'settled') {
+        setPast((turns) => [...turns, { request: requestRef.current, narrative: previous.narrative }])
       }
-      setRequest(trimmed)
+      setRequest(message)
       dispatch({ kind: 'submit' })
 
       void streamChat(
         {
-          message: trimmed,
-          history: buildHistory(past, requestRef.current, previous.narrative, trimmed),
+          message,
+          // A retry is the same question asked again, not a follow-up to
+          // itself: the attempt being replaced never becomes a prior turn.
+          history: archive
+            ? buildHistory(past, requestRef.current, previous.narrative, message)
+            : buildHistory(past, '', '', message),
           // Verbatim, including fields nothing here renders. The server reads
           // stops[].arrival_time off this to hold the plan's start time across
           // the turn, so rebuilding it would move the evening.
@@ -99,7 +114,22 @@ export function useChatTurn(options: StreamChatOptions = {}): ChatTurn {
     [past],
   )
 
-  return { state, request, past, send, cancel }
+  const send = useCallback(
+    (message: string) => {
+      const trimmed = message.trim()
+      if (!trimmed) return
+      run(trimmed, true)
+    },
+    [run],
+  )
+
+  const retry = useCallback(() => {
+    const message = requestRef.current
+    if (!message) return
+    run(message, false)
+  }, [run])
+
+  return { state, request, past, send, retry, cancel }
 }
 
 /**
