@@ -1,0 +1,146 @@
+# One workflow, deliberately small.
+#
+# What runs here is exactly what `make check` runs locally plus the frontend
+# gate, so a green PR means the same thing in both places. What does NOT run
+# here is anything needing a live database or a real OpenAI key: tests/e2e/
+# skips loudly without DATABASE_URL and the eval layers cost money per run.
+# See the `evals` job at the bottom for why that is still switched off.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      # --frozen so CI fails on a stale lockfile instead of quietly resolving
+      # something different from what a deploy would install.
+      - run: uv sync --frozen
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Typecheck
+        run: uv run mypy app/
+
+      # No DATABASE_URL on purpose. tests/e2e/ skips, and that skip is visible
+      # in the log rather than silently mocked -- faking a database to turn
+      # this green would make the gate worth nothing.
+      - name: Test
+        run: uv run pytest tests/ -q
+
+      - name: No legacy deps
+        run: make no-legacy-deps
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+
+      # `npm run build` runs `tsc -b` first, so a type error fails the build.
+      # Running tsc separately anyway gives a clearer failure than a build log.
+      - name: Typecheck
+        run: npx tsc -b
+
+      - name: Lint
+        run: npx eslint .
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+  # The image is built ON the A1 box at deploy time, not here: the A1 is arm64
+  # and these runners are x86. This job proves the Dockerfile is valid and its
+  # dependencies resolve; it does NOT prove the arm64 build, which is verified
+  # on Apple Silicon locally instead (also arm64).
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the API image
+        run: docker build -t city-concierge-api:ci .
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # The deploy path is bash, which is where a silent bug is most expensive
+      # and least likely to be noticed: an unquoted variable in deploy.sh fails
+      # at 2am on the box, not here, unless something checks.
+      - name: Shellcheck the deploy scripts
+        run: shellcheck deploy/*.sh scripts/*.sh
+
+  # -------------------------------------------------------------------------
+  # Deploy. Separate and non-blocking by design: it never gates a PR, and it
+  # stays switched off until the repository variable DEPLOY_ENABLED is set to
+  # 'true'. As of phase 07 the A1 box does not exist (Oracle "Out of host
+  # capacity"), so this job has never run and must not be described as though
+  # it has.
+  #
+  # Required before enabling:
+  #   variable  DEPLOY_ENABLED=true
+  #   secret    DEPLOY_SSH_KEY    ~/.ssh/city_concierge_oracle (no passphrase)
+  #   secret    DEPLOY_HOST       the instance public IP
+  #   secret    DEPLOY_USER       ubuntu
+  # -------------------------------------------------------------------------
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.DEPLOY_ENABLED == 'true'
+    needs: [backend, frontend, image]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install the deploy key
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          # Pin the host key on first use rather than disabling checking, so a
+          # changed key fails the deploy instead of being accepted silently.
+          ssh-keyscan -H "${{ secrets.DEPLOY_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Run deploy.sh on the box
+        run: |
+          ssh -o BatchMode=yes "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
+            'bash -lc "~/app/deploy/deploy.sh"'
+
+  # -------------------------------------------------------------------------
+  # Evals are NOT wired in yet, and this is a note rather than a job.
+  #
+  # `rebuild_plan/07-deploy.md` task 6 asks for the retrieval layer to run per
+  # PR against the box's database. That needs two things this repo does not
+  # have: a reachable Postgres (the A1 is blocked) and a real OPENAI_API_KEY in
+  # CI. Layer 1 (retrieval) needs only the database and an embedding call;
+  # layers 2 and 3 spend real money per run and belong on a schedule, not on
+  # every PR. Wiring it to a mock would make the gate worth nothing, which
+  # CLAUDE.md forbids for exactly this reason.
+  #
+  # When the box exists: add a job with a repo secret for a READ-ONLY role,
+  # `uv run python -m evals.run_retrieval` then
+  # `uv run python -m evals.check_gates --layer retrieval`.
+  # -------------------------------------------------------------------------

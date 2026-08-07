@@ -1,0 +1,94 @@
+# The whole box, in one file. Run from this directory on the A1:
+#
+#   cd ~/app/deploy && docker compose up -d
+#
+# The repo IS the stack: compose file, Caddyfile and deploy script are version
+# controlled beside the app, so `git pull` updates all four together. An earlier
+# draft kept them in a separate ~/stack directory and that is exactly how a
+# Caddyfile drifts out of sync with the routes it proxies.
+
+name: city-concierge
+
+services:
+  db:
+    image: pgvector/pgvector:pg18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: cc
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_DB: city_concierge
+    volumes:
+      # NOT /var/lib/postgresql/data. Postgres 18 stores its cluster in a
+      # major-version subdirectory, and this image exits 1 when the volume is
+      # mounted at the old path -- found the hard way in phase 03b and recorded
+      # in PROGRESS.md. Changing this line back would refuse to start.
+      - pgdata:/var/lib/postgresql
+    # Deliberately no `ports:`. The database is reachable on the compose
+    # network by service name and from nowhere else; the security list never
+    # opens 5432 either. Two independent controls, on purpose.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cc -d city_concierge"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  api:
+    build:
+      # The Dockerfile is at the repo root and needs app/, alembic/ and
+      # configs/ in its context.
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      # The password never crosses a network: db resolves on the compose
+      # bridge, and this URL is only ever assembled inside the container.
+      DATABASE_URL: postgresql://cc:${POSTGRES_PASSWORD}@db:5432/city_concierge
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?set OPENAI_API_KEY in deploy/.env}
+      # Deliberately empty: `retime` falls back to haversine with no network.
+      # Filling it in is a new billing decision, not a config tweak.
+      GOOGLE_DIRECTIONS_API_KEY: ${GOOGLE_DIRECTIONS_API_KEY:-}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      LLM_MODEL: ${LLM_MODEL:-gpt-5.4-mini}
+      # The spend caps. Off in the repo default, on here -- this is the only
+      # place the app is exposed to the public internet.
+      CHAT_RATE_LIMIT_PER_IP_PER_DAY: ${CHAT_RATE_LIMIT_PER_IP_PER_DAY:-20}
+      CHAT_RATE_LIMIT_GLOBAL_PER_DAY: ${CHAT_RATE_LIMIT_GLOBAL_PER_DAY:-300}
+      # Safe here and only here: Caddy is the sole route in, and it appends the
+      # peer address it saw to X-Forwarded-For.
+      TRUST_PROXY_HEADERS: "true"
+    depends_on:
+      db:
+        condition: service_healthy
+    # Also no `ports:`. Caddy proxies to it over the compose network; exposing
+    # 8000 on the host would put an un-TLS'd copy of the API on the internet
+    # beside the one that has a certificate.
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      # ":80" serves plain HTTP on the instance IP, which is what works before
+      # a domain exists. A hostname here makes Caddy issue a certificate
+      # automatically -- nothing else in this file changes.
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # The built SPA. deploy.sh runs `npm run build` and this is where the
+      # output lands; VITE_ vars are baked in at that build, so rebuilding the
+      # frontend is the only way to change them.
+      - ../frontend/dist:/srv:ro
+      # Issued certificates. Losing this volume means re-issuing on every
+      # restart and walking into Let's Encrypt rate limits.
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

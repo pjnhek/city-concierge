@@ -224,6 +224,17 @@ class Settings(BaseSettings):
     db_pool_min_connections: int = 0
     db_pool_max_connections: int = 10
 
+    # Daily caps on the pipeline endpoints. 0 disables a counter; both default
+    # to 0 so a laptop run, the eval harness and the smoke script are never
+    # refused by a limiter they did not ask for. The deployment sets real
+    # numbers -- see app/ratelimit.py and deploy/stack.env.example.
+    chat_rate_limit_per_ip_per_day: int = 0
+    chat_rate_limit_global_per_day: int = 0
+    # Read the client address from X-Forwarded-For. True ONLY behind a reverse
+    # proxy that appends it; direct-to-uvicorn this makes the per-IP cap
+    # trivially spoofable.
+    trust_proxy_headers: bool = False
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @property

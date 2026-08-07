@@ -19,7 +19,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -28,6 +28,7 @@ from app.db import close_db_pool, get_conn
 from app.pipeline.models import Itinerary, PlaceCard
 from app.pipeline.run import PipelineResult, run_pipeline
 from app.query_log import log_query
+from app.ratelimit import client_address, get_rate_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,39 @@ def health() -> JSONResponse:
         return JSONResponse(status_code=503, content={"status": "degraded", "db": "error"})
 
     return JSONResponse(content={"status": "ok", "db": "ok"})
+
+
+def enforce_chat_rate_limit(request: Request) -> None:
+    """Refuse a turn that is over the daily cap, in the shape the client expects.
+
+    `HTTPException` is the mechanism on purpose: FastAPI renders it as
+    `{"detail": ...}` with the headers attached, which is exactly the contract
+    `rebuild_plan/07-deploy.md` task 7 pinned and exactly what
+    `frontend/src/api/chat.ts` classifies as `rate_limited`. A limiter that
+    answered 503, or 429 with a validation-shaped body, would land in the
+    generic fault register and waste the countdown state the client already
+    implements.
+
+    Applied to `/chat` **and** `/chat/sync`: they run the same pipeline and
+    spend the same money, so capping only the one the browser uses would leave
+    the cheaper door to the same key wide open.
+    """
+    refusal = get_rate_limiter().check(
+        client_address(
+            request.client.host if request.client else None,
+            request.headers.get("x-forwarded-for"),
+            trust_proxy=get_settings().trust_proxy_headers,
+        ),
+        datetime.now(timezone.utc),
+    )
+    if refusal is None:
+        return
+
+    raise HTTPException(
+        status_code=429,
+        detail=refusal.detail,
+        headers={"Retry-After": str(refusal.retry_after_seconds)},
+    )
 
 
 class ChatRequest(BaseModel):
@@ -131,7 +165,7 @@ def _done_payload(result: PipelineResult) -> dict:
     }
 
 
-@app.post("/chat")
+@app.post("/chat", dependencies=[Depends(enforce_chat_rate_limit)])
 async def chat(request: ChatRequest) -> StreamingResponse:
     """Stream the pipeline as it runs.
 
@@ -204,7 +238,7 @@ async def chat(request: ChatRequest) -> StreamingResponse:
     )
 
 
-@app.post("/chat/sync")
+@app.post("/chat/sync", dependencies=[Depends(enforce_chat_rate_limit)])
 async def chat_sync(request: ChatRequest) -> JSONResponse:
     """The same pipeline, one JSON response. For tests and the eval harness.
 
