@@ -1,0 +1,13 @@
+# Copy to infra/terraform.tfvars and fill in. Gitignored.
+#
+# Only tenancy_ocid has no default; everything else is defaulted in
+# variables.tf to the values phase 00 actually provisioned, so a normal run
+# needs exactly this one line.
+
+tenancy_ocid = "ocid1.tenancy.oc1..REPLACE_ME"
+
+# Uncomment to override a default:
+# region              = "us-sanjose-1"
+# oci_config_profile  = "APIKEY"
+# ssh_public_key_path = "~/.ssh/city_concierge_oracle.pub"
+# allow_ssh_from      = "203.0.113.4/32"

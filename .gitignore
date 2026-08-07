@@ -8,7 +8,10 @@ node_modules/
 dist/
 .DS_Store
 infra/.terraform/
+infra/.terraform.lock.hcl
 infra/*.tfstate*
+infra/terraform.tfvars
+infra/*.auto.tfvars
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/

@@ -1,0 +1,38 @@
+# Local verification of the SERVING PATH, on a laptop, without the A1 box.
+#
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.local.yml \
+#     --env-file <your-env> up -d api caddy
+#
+# What this exists for: the one deployment defect that is invisible to every
+# other check. app/main.py sends `X-Accel-Buffering: no`, but that is a request
+# to the proxy, not a guarantee -- if Caddy buffers the response anyway, a 0.2s
+# first SSE frame arrives as a 5s blank screen and /health, the container state,
+# the tests and the eval gates all still pass. The only way to catch it is to
+# watch frames arrive through the real Caddy config:
+#
+#   curl -N -X POST http://127.0.0.1:8080/chat \
+#     -H 'Content-Type: application/json' -d '{"message":"dinner then a drink"}'
+#
+# Differences from the box, all deliberate:
+#   - the `db` service is not started; the api points at the existing local
+#     Docker Postgres (5,855 real places) so this runs against the real corpus
+#     rather than an empty database
+#   - Caddy is on 8080, so it does not need root or a free port 80
+#   - plain HTTP only; TLS needs a real hostname and cannot be tested here
+
+services:
+  api:
+    environment:
+      DATABASE_URL: postgresql://cc:localdev@host.docker.internal:5435/city_concierge
+    # The compose-network database is not running in this configuration.
+    depends_on: !reset []
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  caddy:
+    ports: !override
+      - "8080:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../frontend/dist:/srv:ro
+    depends_on: !reset []

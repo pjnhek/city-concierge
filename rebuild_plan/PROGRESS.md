@@ -12,7 +12,7 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 | 04 Pipeline backend | ✅ done (**PR #2**, `6afa5d8`) — task 9 stays `[~]`: p50 is the one target not met | 570 tests green. Live smoke: **all 4 checks pass on every run; 2 of 3 targets met** (ttfb 0.24-0.31s ✅, max 3 LLM calls ✅, **p50 6.10-6.45s ❌ vs the 6s target**). The miss is provider drift, proved by re-running the pre-fix commit today: same code, 4.05-4.99s yesterday, 5.60-8.45s today. Three cross-AI review passes, 17 findings, 15 fixed + 2 rejected on evidence | 2026-08-06 |
 | 05 Evals | ✅ done (**PR #3**, `6e609f8`) — task 2 stays `[~]`: the walking-budget gates are the one target not met | 3 layers, **622 tests green** on `main` after the merge. Every gate passes except the two walking-budget checks in layer 2 (**0.769 vs 0.900**), the direct consequence of a product call to report rather than enforce the budget. The evals found **six** phase-04 defects, all confirmed live; the cross-AI review then found **seven** more, four of them in the eval harness itself | 2026-08-06 |
 | 06 Frontend | ✅ done (**PR #4**) — all 7 tasks `[x]` | Vite 8 + React 19 + TS + Tailwind v4. **123 frontend tests + 639 backend tests green** (88 at first ship, +35 from the post-ship hardening pass in the same PR), eslint/tsc/build clean, all 17 e2e eval gates pass, smoke 4/4 with all three targets met. Verified live against the real corpus, including the hard path: 9 caveats, a dropped stop, `narrative_replaced` firing. Map verified live too, on a new browser key: numbered plates, a real Directions walking route, and the no-key printed plate. Cross-AI review: 3 findings, all real, all fixed | 2026-08-06 |
-| 07 Deploy + CI + Terraform | ☐ not started | | |
+| 07 Deploy + CI + Terraform | ⏸ **partially delivered (PR #5)** — blocked on 00 (A1 capacity). **Nothing is deployed.** | Done and verified `[x]`: 1 Dockerfile, 3 Caddyfile, 4 frontend build, 7 rate limit, 10 Terraform written. `[~]` on the box: 2 compose, 5 deploy.sh, 6 CI, 8 deployed smoke, 11 terraform import, 12 provision.sh. Task 9 untouched. **678 backend tests (+39) + 123 frontend green**, smoke 4/4 all three targets met (p50 4.88s), 17/17 e2e gates pass, shellcheck + `terraform validate` clean. Verified on a laptop against the real corpus: image builds **aarch64** non-root, `/health` 200 **through Caddy**, SSE **first frame 0.265s / 48 frames over 5.91s** (not buffered), limiter refuses on every path incl. a forged `X-Forwarded-For`. Cross-AI review: see decisions log | 2026-08-06 |
 
 Statuses: `☐ not started` · `▶ in progress` · `✅ done (PR #N / commit)` · `⏸ blocked: <why>`
 
@@ -50,6 +50,35 @@ tail -f /tmp/a1-launch.log
 ```
 
 Note: a freshly uploaded API key takes ~1 minute to propagate before it authenticates.
+
+**The retry loop is NOT running (checked 2026-08-06).** It died on 2026-08-05 at attempt 97
+with `AUTH FAILED` — the session token expired, exactly the ~24h lifetime the phase-00 note
+predicts. Every one of its 97 attempts returned "out of host capacity". Restart it with:
+
+```bash
+oci session authenticate --region us-sanjose-1 --profile-name DEFAULT
+nohup ./scripts/oci_launch_retry.sh --allow-fallback > /tmp/a1-launch.log 2>&1 &
+```
+
+## Phase 07 deferred items — ALL blocked on the A1 box
+
+Nothing in this table is a decision left open; every one is written and waiting for
+hardware. See `rebuild_plan/07-deploy.md` for the per-task detail.
+
+| Item | State | What unblocks it |
+|---|---|---|
+| Compose stack on the box (task 2) | written, run on a laptop only | the instance |
+| `deploy/deploy.sh` end to end (task 5) | written, shellcheck-clean, never run | the instance |
+| CI workflow first run (task 6) | ✅ **ran on PR #5, 4/4 jobs pass** (backend, frontend, image, scripts) | done |
+| CI deploy job (task 6) | gated off by repo variable `DEPLOY_ENABLED` | the instance + 3 secrets |
+| Retrieval evals in CI (task 6) | deliberately not wired | a reachable Postgres + a CI `OPENAI_API_KEY` |
+| Deployed smoke from a phone (task 8) | not done | the instance |
+| **Maps key referrer** (task 4/8) | **not done, and silent when wrong** | a deployed origin to add |
+| TLS / Let's Encrypt (task 3) | `{$SITE_ADDRESS}` is `:80` | a domain + an A record |
+| Watchdog (task 9) | untouched | the instance |
+| `terraform plan` / `import` (task 11) | `validate` only | the instance |
+| `provision.sh` on a real box (task 12) | written, shellcheck-clean, never run | the instance |
+| Nightly backups to Object Storage | bucket + lifecycle written in `infra/` | the instance |
 
 ## Local database (the phase-02 workaround, 2026-08-05)
 
@@ -106,6 +135,136 @@ uvicorn + curl /health     {"status":"ok","db":"ok"}   HTTP 200
 
 Record any deviation from the plan files here (what changed, why), so later sessions
 don't re-litigate. Keep it to one line per decision.
+
+- 2026-08-06 (phase 07): **Cross-AI review (codex, bugs-only, against the phase-07 diff):
+  four findings, ALL FOUR real, all fixed, none rejected.** Every one was reproduced before
+  anything was edited, and the two serious ones were **both in the rate limiter** — the new
+  code written with the most confidence, which is the phase-05 lesson repeating exactly.
+  **(a) A malformed body consumed the budget without spending a cent.** The limiter was a
+  `Depends`, and FastAPI resolves dependencies BEFORE it validates the request body: 300
+  posts of `{}` each returned 422 and each burned one of the day's 300 itineraries, closing
+  the door on every real visitor until midnight UTC. Reproduced (`{}` → 422, global counter
+  0 → 2 over two requests). The check now runs as the first statement of each handler,
+  where `ChatRequest` has already parsed, so the counters only move for a request actually
+  about to spend money. A raw-request flood is a different problem with a different answer
+  (the reverse proxy) and this cap was never the control for it.
+  **(b) My "no lock needed" comment was wrong twice over, and the caps could be exceeded.**
+  It argued that uvicorn's single event loop plus no `await` inside `check()` made the
+  read-modify-write atomic. But FastAPI runs a *synchronous* dependency in an **AnyIO worker
+  thread** — verified by instrumenting `check()` and printing the thread name — so the
+  enforcement path was never on the event loop at all. And the argument was about the
+  *caller* rather than about the class, which is precisely the kind of invariant a future
+  caller breaks silently. Reproduced: 64 threads against a cap of 5 let **9** through. Now
+  under one lock covering the whole check-then-act. Worth keeping: at the default switch
+  interval the race did **not** reproduce — a natural-workload test passed straight over it,
+  and it only appeared at `sys.setswitchinterval(1e-6)`. The regression test sets that
+  interval deliberately, and was confirmed to go red without the lock.
+  **(c) `openssl rand -base64 32` for `POSTGRES_PASSWORD` produces an invalid URL about
+  half the time.** Found independently while the review was still running and fixed before
+  it reported, but codex's evidence is the better one: psycopg2 parses
+  `postgresql://cc:abc/def@db:5432/city_concierge` as
+  `{'dbname': 'def@db:5432/city_concierge', 'host': 'cc', 'port': 'abc'}` — it **silently
+  misparses** rather than erroring, so the failure points at the host, not the password.
+  Now `-hex`, which is URL-safe by construction.
+  **(d) `provision.sh` could abort while persisting firewall rules.** The fallback wrote
+  `/etc/iptables/rules.v4` without the package or the directory necessarily existing; under
+  `set -euo pipefail` that aborts provisioning *after* opening the runtime rules but before
+  cloning the app — leaving a half-provisioned box whose firewall reverts on reboot. Now
+  installs `iptables-persistent` first (debconf-preseeded, or it opens an interactive dialog
+  and hangs an unattended run) and creates the directory.
+  Codex found **no** defect in the Caddy matcher, the SSE proxy settings, the Docker secret
+  exclusion, the absent Postgres port, or `deploy.sh`'s health loop, and said so explicitly.
+
+- 2026-08-06 (phase 07): **Three product calls, all the user's, made before any code was
+  written.** (a) **The spend cap counts BOTH per-IP and globally.** Per-IP alone is
+  unbounded (the exposure is the cap times however many addresses turn up); global alone
+  lets the first visitor spend the whole day in minutes and hand everyone after them a
+  closed door. So: `CHAT_RATE_LIMIT_PER_IP_PER_DAY=20` enforces fairness and
+  `CHAT_RATE_LIMIT_GLOBAL_PER_DAY=300` **is** the maximum daily bill. (b)
+  **`GOOGLE_DIRECTIONS_API_KEY` stays empty in production.** `retime` falls back to
+  haversine, so arrival times remain straight-line estimates and the UI already labels
+  them as such; the map's route line is drawn by the *browser* key and is real either way.
+  Filling it in would add a second metered API behind one public URL for accuracy the
+  product does not claim. (c) **The Caddyfile is parameterised (`{$SITE_ADDRESS}`) rather
+  than committed to a hostname**, because no A record can point at an IP that does not
+  exist; `:80` today, a hostname later, and Caddy issues the certificate with no other
+  change.
+
+- 2026-08-06 (phase 07): **Caddy proxies bare `/chat` and `/health`, NOT the `/api/*`
+  prefix `07-deploy.md` sketched.** The backend serves no such prefix (`app/main.py`), so
+  the sketched design silently required a path rewrite in the proxy; and
+  `frontend/vite.config.ts` proxies the bare paths in development. Matching dev exactly is
+  what lets `VITE_API_URL` stay **empty** — same-origin — which keeps CORS out of the one
+  code path whose failure mode is silence. The phase file was corrected in the same PR.
+  Matcher is `path /chat /chat/* /health`.
+
+- 2026-08-06 (phase 07): **`flush_interval -1` is load-bearing and was verified rather
+  than assumed.** `app/main.py` sends `X-Accel-Buffering: no`, but that is a *request* to
+  the proxy, not a guarantee. A buffered SSE stream turns a 0.2s first frame into a 5s
+  blank screen while `/health`, the container state, all 666 tests and all 17 eval gates
+  still pass — there is no signal anywhere else. Measured through the real Caddy config
+  against the real corpus: **first frame 0.265s, 48 frames spread over 5.91s**, phases at
+  0.27 / 3.03 / 4.13 / 5.64s. Buffered, they would have arrived together at the end.
+  `deploy/docker-compose.local.yml` exists precisely so this stays re-checkable without
+  the box.
+
+- 2026-08-06 (phase 07): **`X-Forwarded-For` is read LAST-entry-wins, and that is the
+  difference between a cap and a decoration.** Caddy appends the peer address it saw to
+  whatever the client sent, so with exactly one trusted proxy the real client is rightmost
+  and anything the visitor forged is pushed left. Reading `[0]` — the common shorthand —
+  would let any visitor send `X-Forwarded-For: <random>` on every request and never hit
+  the per-IP cap at all. **Verified through real Caddy, not reasoned about**: two requests
+  carrying *different* forged addresses collapsed to the same real peer and the second was
+  refused. Gated behind `TRUST_PROXY_HEADERS`, false by default, true only in the compose
+  stack — reading the header when nothing overwrites it is exactly the spoofable case.
+
+- 2026-08-06 (phase 07): **Both rate limits default to 0 (off), and a refused request
+  counts against neither counter.** Default-off because `evals/run_e2e.py` and
+  `scripts/smoke_chat.py` each fire 30+ requests at a real uvicorn from 127.0.0.1: a
+  limiter on by default would refuse a verification run and read as a pipeline regression.
+  Refusals not counting is the load-bearing half — a refusal spends no money, so charging
+  it would let an address already over its own cap drain the shared allowance for
+  everybody by continuing to knock. The limiter is in-process and unlocked on purpose: one
+  uvicorn worker by design, one event loop, and `check()` has no `await` in it, so the
+  read-modify-write cannot interleave. A Postgres-backed counter was considered and
+  rejected — durability on the hot path that a bill this size does not earn. Applied to
+  `/chat/sync` as well as `/chat`, since capping only the door the browser uses would
+  leave the cheaper one to the same key wide open.
+
+- 2026-08-06 (phase 07): **`POSTGRES_PASSWORD` must be generated with `openssl rand -hex`,
+  not `-base64`.** It is interpolated into `postgresql://cc:${POSTGRES_PASSWORD}@db:5432/...`
+  and base64's alphabet contains `/` and `+`; a `/` ends the URL's authority section, so
+  the API fails to connect with an error pointing at the *host*. The first draft of
+  `deploy/stack.env.example` recommended `-base64 32` and would have handed whoever ran it
+  a roughly 1-in-3 chance of an unexplainable connection failure on first deploy.
+
+- 2026-08-06 (phase 07): **Terraform is written, `validate`-clean, and has never been
+  planned, imported or applied**, because there is no instance. `validate` checks syntax
+  and provider schema and proves nothing about whether these resources match what phase 00
+  built — `infra/README.md` carries that table so nobody reads a green `validate` as a
+  green `plan`. Import-not-apply is unchanged from the 2026-08-05 decision and the reason
+  is now sharper: the compartment holds the only live copy of a database that took a
+  billing rescue to recover, and A1 capacity is a lottery, so destroying a running
+  instance to test a config risks not getting one back. The compartment is deliberately
+  **not** managed by Terraform. `instance_ocpus`/`instance_memory_gb` carry `validation`
+  blocks refusing anything above 2/12, because Always Free was halved on 2026-06-15 and
+  this tenancy is PAYG — an over-provision bills rather than being refused.
+
+- 2026-08-06 (phase 07): **CI's `scripts` job would have failed on its own first run.**
+  `shellcheck` exits 1 on an *info*-level finding, and `deploy/provision.sh` had one
+  (SC1091, sourcing `/etc/os-release` inline). Caught by running shellcheck in Docker
+  rather than trusting that the step would pass, which is the same lesson as the SSE
+  timing check: a CI step nobody has executed is a hypothesis. The eval job is
+  deliberately **not** wired in — it needs a reachable Postgres and a real
+  `OPENAI_API_KEY`, and pointing it at a mock would make the gate worth nothing.
+
+- 2026-08-06 (phase 07): **PR #4 was merged with ~1,200 uncommitted lines that were sitting
+  in the working tree**, not as it stood on the remote. The post-phase-06 hardening entry
+  below (failure taxonomy, idle watchdog, stale-plan fix, and the three defects found by
+  looking at the screen) had been written and left uncommitted; the branch was 0 commits
+  ahead of `origin`. Merging as instructed would have stranded all of it. Committed as
+  `965fa51` after verifying it green (123 frontend / 639 backend), then merged. Recorded
+  because the phase-06 row said **88** frontend tests and the real number was 123.
 
 - 2026-08-06 (post-phase-06 hardening, same branch): **The client now has a failure
   TAXONOMY instead of one error string, and phase 07 owes it a 429.** Every transport

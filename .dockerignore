@@ -1,0 +1,28 @@
+# Keep the build context small and, more importantly, keep secrets out of it.
+# A COPY of the repo root would otherwise bake .env into a layer.
+.env
+.env.*
+!.env.example
+
+.git
+.github
+.venv
+node_modules
+frontend
+rebuild_plan
+evals
+tests
+scripts
+infra
+deploy
+
+__pycache__
+*.pyc
+*.egg-info
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.impeccable
+build
+dist
+.DS_Store

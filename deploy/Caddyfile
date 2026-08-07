@@ -1,0 +1,63 @@
+# SPA at the root, API on the paths the client actually posts to.
+#
+# {$SITE_ADDRESS} comes from the environment (see docker-compose.yml):
+#   :80                    -> plain HTTP on the instance IP, before a domain
+#   city-concierge.example -> automatic Let's Encrypt, nothing else changes
+{$SITE_ADDRESS} {
+	encode zstd gzip
+
+	# The API routes, matched by the paths app/main.py actually serves. NOT an
+	# /api/* prefix, which is what rebuild_plan/07-deploy.md originally
+	# sketched: the backend has no such prefix, so that design needed a path
+	# rewrite here, and the dev proxy in frontend/vite.config.ts proxies bare
+	# /chat and /health. Matching dev exactly means VITE_API_URL stays empty,
+	# the stream stays same-origin, and there is no CORS in the one code path
+	# whose failure mode is silence.
+	@api path /chat /chat/* /health
+	handle @api {
+		reverse_proxy api:8000 {
+			# SSE. app/main.py already sends X-Accel-Buffering: no, but that is
+			# a request to the proxy and this is the proxy agreeing: without
+			# flush_interval -1 Caddy buffers the response and a 0.2s first
+			# frame arrives as a 5s blank screen. Every health check still
+			# passes while that happens, which is what makes it worth pinning
+			# here rather than trusting the header.
+			flush_interval -1
+
+			# A turn is two or three model calls and can legitimately run past
+			# a default read timeout. The client has its own 45s idle watchdog,
+			# so this only needs to be longer than that -- the browser gives up
+			# on silence before the proxy does, and says so.
+			transport http {
+				read_timeout 300s
+				write_timeout 300s
+			}
+		}
+	}
+
+	# Everything else is the built SPA, with the usual single-page fallback so
+	# a deep link or a refresh does not 404.
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+
+	# The API is same-origin, so no CSP connect-src gymnastics are needed for
+	# it. The Maps script and its tiles are the one cross-origin thing the page
+	# loads, and they are allowed explicitly rather than by opening the policy.
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+		# Only sent over TLS; harmless on the :80 path because browsers ignore
+		# it there, and correct the moment a real hostname is set.
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}
