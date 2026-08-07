@@ -97,6 +97,7 @@ def _itinerary_payload(result: PipelineResult) -> dict:
     return {
         "stops": [
             PlaceCard(
+                slot=stop.slot,
                 place_id=stop.place_id,
                 name=stop.name,
                 address=stop.address,

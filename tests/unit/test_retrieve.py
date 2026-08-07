@@ -17,6 +17,8 @@ import pytest
 
 from app.pipeline import retrieve
 from app.pipeline.filters import SearchFilters
+from app.pipeline.models import SlotSpec
+from app.pipeline.relax import normalise_terms
 from app.pipeline.retrieve import (
     _VIEW_FOR_TABLE,
     ALLOWED_EMBEDDING_TABLES,
@@ -27,6 +29,7 @@ from app.pipeline.retrieve import (
     get_details_many,
     nearby,
     semantic_search,
+    unenforceable_dietary,
 )
 
 # --- contract test for the view mapping ------------------------------------
@@ -435,3 +438,45 @@ def test_non_vector_queries_do_not_pay_for_scan_settings(patch_get_conn) -> None
     cursor = patch_get_conn([])
     get_details("ChIJIQBpAG2ahYAR_6128GcTUEo")
     assert not [sql for sql, _ in cursor.statements if sql.startswith("SET LOCAL")]
+
+
+class TestUnenforceableDietary:
+    """The caveat side of the dietary story.
+
+    Nothing covered this function before phase 06, which is how the duplicate
+    below reached a live response: three slots, and two of them spelled the
+    same requirement differently.
+    """
+
+    @staticmethod
+    def _slot(index: int, dietary: list[str]) -> SlotSpec:
+        return SlotSpec(index=index, category="restaurant", query_text="dinner", dietary=dietary)
+
+    def test_vegetarian_is_enforceable_and_earns_no_caveat(self) -> None:
+        # It is the one term `serves_vegetarian` actually means.
+        assert unenforceable_dietary([self._slot(0, ["vegetarian"])]) == []
+
+    def test_vegan_earns_a_caveat_even_though_it_binds_the_filter(self) -> None:
+        # A vegetarian bakery uses butter and eggs. The filter narrows; the
+        # data cannot promise.
+        assert unenforceable_dietary([self._slot(0, ["vegan"])]) == ["vegan"]
+
+    def test_one_requirement_spelled_two_ways_is_one_caveat(self) -> None:
+        # The defect. Each of these becomes a caveat sentence, so two
+        # spellings produced two sentences making the identical admission
+        # about the identical constraint.
+        slots = [self._slot(0, ["gluten free"]), self._slot(1, ["gluten-free"])]
+        assert unenforceable_dietary(slots) == ["gluten free"]
+
+    def test_the_first_spelling_is_the_one_shown(self) -> None:
+        slots = [self._slot(0, ["Gluten-Free"]), self._slot(1, ["gluten free"])]
+        assert unenforceable_dietary(slots) == ["Gluten-Free"]
+
+    def test_genuinely_different_requirements_each_get_a_caveat(self) -> None:
+        slots = [self._slot(0, ["halal"]), self._slot(1, ["kosher"]), self._slot(2, ["halal"])]
+        assert unenforceable_dietary(slots) == ["halal", "kosher"]
+
+    def test_it_agrees_with_the_normaliser_soften_protects_words_with(self) -> None:
+        # If these two ever disagree about what "gluten-free" is, a caveat
+        # will claim something the filter did not do.
+        assert normalise_terms("gluten-free") == normalise_terms("gluten free")

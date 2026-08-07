@@ -113,11 +113,32 @@ Verify TLS issued: `curl -sI https://your-domain.com | head -1`.
   Optionally on push to `main`: SSH to the box and run `deploy.sh` using a deploy key stored
   as a repo secret. Keep the deploy job separate and non-blocking.
 
-- [ ] **7. Smoke the deployed stack** from a phone on cellular (not your laptop, not your
+- [ ] **7. Rate limit `/chat`, and answer a refusal in the shape the frontend already
+  expects.** Confirmed product decision, 2026-08-06: the deployment is capped to a bounded
+  spend, because every turn spends the owner's OpenAI key and anyone holding the URL can
+  spend it. The window (per IP, per day, or both) is still open; the wire contract is not:
+
+  | | |
+  |---|---|
+  | status | **429** |
+  | `Retry-After` | seconds (`120`) or an HTTP-date. Optional, and worth sending: it is the only thing that can tell the visitor when to come back |
+  | body | `{"detail": "..."}`, one sentence, user-facing. It is printed verbatim under the notice |
+
+  The frontend (`frontend/src/api/chat.ts`) classifies 429 as `rate_limited` and renders it
+  as a house notice with a live countdown, held shut until the deadline — a designed answer,
+  never an error. A `Retry-After` beyond six hours is ignored as unusable. Nothing else needs
+  to change on the client. A limiter that answers 503, or 429 with a validation-shaped body,
+  gets the generic fault register instead and wastes the state that already exists.
+
+- [ ] **8. Smoke the deployed stack** from a phone on cellular (not your laptop, not your
   wifi): open the URL, send a query, get an itinerary with map and route. Record timings in
   `PROGRESS.md` — the whole point of this topology is that there is no cold start to excuse.
+  Two states to check on the same trip, because both are one-line fixes on the box and
+  invisible from a laptop: the map (a browser key referrer-locked to `localhost:5173` refuses
+  on the deployed hostname, and the app falls back to the printed plate saying so), and the
+  limiter (hit it deliberately and confirm the house notice, not the fault register).
 
-- [ ] **8. Optional: watchdog on a free E2.1.Micro.** The second Always Free AMD instance is
+- [ ] **9. Optional: watchdog on a free E2.1.Micro.** The second Always Free AMD instance is
   too small for real work but it is always on. Use it to curl `/health` every 5 minutes and
   alert you (email, ntfy, whatever) when the A1 stops answering. Also keeps the account from
   looking idle.
@@ -128,10 +149,10 @@ Decided 2026-08-05: build by hand first, codify second. The justification is not
 practice, it is that Always Free reclaims idle compute and A1 capacity is a lottery, so you
 *will* rebuild this instance at some point and want it to be one command.
 
-- [ ] **9.** Write `infra/` for OCI: compartment, VCN, subnet, security list (22/80/443),
+- [ ] **10.** Write `infra/` for OCI: compartment, VCN, subnet, security list (22/80/443),
   the A1 instance, the boot volume, the backup bucket. Roughly 100 lines with the `oci`
   provider. State stays local (gitignored) or in the backup bucket.
-- [ ] **10. Import the running box rather than recreating it** — never `destroy`/`apply` your
+- [ ] **11. Import the running box rather than recreating it** — never `destroy`/`apply` your
   live data to test the config:
 
 ```bash
@@ -143,7 +164,7 @@ terraform plan    # must report: No changes.
 A clean plan against imported hand-built infra is the actual proof the config is correct,
 and it is a better interview story than a greenfield `apply`.
 
-- [ ] **11.** Keep provisioning out of Terraform: a `provision.sh` (or cloud-init) installs
+- [ ] **12.** Keep provisioning out of Terraform: a `provision.sh` (or cloud-init) installs
   Docker, restores the compose stack, and pulls the app. Terraform makes the box, the script
   makes it useful.
 
