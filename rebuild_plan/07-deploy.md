@@ -192,7 +192,7 @@ Verify TLS issued: `curl -sI https://your-domain.com | head -1`.
   spend, because every turn spends the owner's OpenAI key and anyone holding the URL can
   spend it. The window (per IP, per day, or both) is still open; the wire contract is not:
 
-  **Window decided 2026-08-06 (user's call): both.** `app/ratelimit.py`, 27 new tests.
+  **Window decided 2026-08-06 (user's call): both.** `app/ratelimit.py`, 39 new tests.
   Per-IP (`CHAT_RATE_LIMIT_PER_IP_PER_DAY`, 20 in production) enforces fairness; the
   global ceiling (`CHAT_RATE_LIMIT_GLOBAL_PER_DAY`, 300) **is** the maximum daily bill.
   Per-IP alone is unbounded — the exposure is the cap times however many addresses turn
@@ -314,7 +314,7 @@ Rewritten 2026-08-06 to match the routes actually served. The originals below as
 ```bash
 uv run ruff check .                       All checks passed!
 uv run mypy app/                          Success: no issues in 24 source files
-DATABASE_URL=... uv run pytest tests/     666 passed
+DATABASE_URL=... uv run pytest tests/     678 passed
 make no-legacy-deps                       OK
 cd frontend && npx tsc -b && npx eslint . && npm test && npm run build
                                           clean, clean, 123 passed, built

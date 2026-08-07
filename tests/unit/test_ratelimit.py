@@ -279,3 +279,137 @@ class TestAllowedRequestReachesThePipeline:
 def test_module_level_factory_is_still_the_default():
     """Guards the monkeypatch target: main must resolve the limiter lazily."""
     assert main.get_rate_limiter is ratelimit.get_rate_limiter
+
+
+class TestARejectedBodyDoesNotConsumeTheBudget:
+    """Cross-AI review finding 1, reproduced before it was fixed.
+
+    The limiter used to be a `Depends`, and FastAPI resolves dependencies
+    BEFORE it validates the request body. So a request that could never reach
+    the pipeline still spent one of the day's itineraries: 300 posts of `{}`
+    each returned 422 and each consumed a global slot, closing the door on
+    every real visitor until midnight UTC for the price of a malformed body.
+
+    It is now called from the handler body, after `ChatRequest` has parsed.
+    """
+
+    @pytest.fixture
+    def counting(self, monkeypatch):
+        async def fake_run_pipeline(*_args, **_kwargs):
+            raise RuntimeError("reached the pipeline")
+
+        async def no_log(*_args, **_kwargs):
+            return None
+
+        limiter = DailyRateLimiter(per_ip_per_day=0, global_per_day=300)
+        monkeypatch.setattr(main, "run_pipeline", fake_run_pipeline)
+        monkeypatch.setattr(main, "log_query", no_log)
+        monkeypatch.setattr(main, "get_rate_limiter", lambda: limiter)
+        with TestClient(main.app) as client:
+            yield client, limiter
+
+    @pytest.mark.parametrize(
+        ("body", "why"),
+        [
+            ({}, "missing the required `message`"),
+            ({"message": 12345}, "`message` is the wrong type"),
+            ({"message": "hi", "history": "not-a-list"}, "`history` is the wrong type"),
+        ],
+    )
+    @pytest.mark.parametrize("path", ["/chat", "/chat/sync"])
+    def test_a_422_costs_nothing(self, counting, path, body, why):
+        client, limiter = counting
+
+        response = client.post(path, json=body)
+
+        assert response.status_code == 422, why
+        assert limiter._global == 0, f"a 422 ({why}) consumed budget"
+
+    @pytest.mark.parametrize("path", ["/chat", "/chat/sync"])
+    def test_a_valid_body_does_count(self, counting, path):
+        """The other direction: the fix must not stop counting real requests."""
+        client, limiter = counting
+
+        client.post(path, json={"message": "dinner then a drink"})
+
+        assert limiter._global == 1
+
+
+class TestConcurrentCallersCannotExceedTheCap:
+    """Cross-AI review finding 2, reproduced before it was fixed.
+
+    The original argued no lock was needed: "uvicorn runs a single event loop
+    and `check()` has no `await`, so nothing can interleave". Wrong twice.
+    FastAPI runs a *synchronous* dependency in an AnyIO worker thread, so the
+    enforcement path was never on the event loop; and the argument was about
+    the caller rather than about this class, which is the kind of invariant a
+    future caller silently breaks.
+
+    Measured on the unlocked version: 64 threads against a cap of 5 let 9
+    through -- both counters read below the cap, both callers passed, both
+    proceeded to the paid pipeline.
+    """
+
+    @staticmethod
+    def _hammer(limiter, threads: int, ip: str = "203.0.113.1") -> int:
+        import threading
+
+        barrier = threading.Barrier(threads)
+        allowed: list[int] = []
+        guard = threading.Lock()
+
+        def run() -> None:
+            barrier.wait()
+            if limiter.check(ip, NOON) is None:
+                with guard:
+                    allowed.append(1)
+
+        workers = [threading.Thread(target=run) for _ in range(threads)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        return len(allowed)
+
+    @pytest.mark.parametrize("cap", [1, 5])
+    def test_per_ip_cap_holds_under_contention(self, cap):
+        import sys
+
+        # Preempt aggressively. At the default switch interval the race window
+        # is narrow enough that the unlocked version passed this test, which is
+        # exactly what made the bug survive review in the first place.
+        original = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            worst = 0
+            for _ in range(200):
+                limiter = DailyRateLimiter(per_ip_per_day=cap, global_per_day=0)
+                worst = max(worst, self._hammer(limiter, threads=32))
+        finally:
+            sys.setswitchinterval(original)
+
+        assert worst == cap, f"{worst} callers passed a cap of {cap}"
+
+    def test_global_cap_holds_under_contention(self):
+        import sys
+
+        original = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            worst = 0
+            for _ in range(200):
+                limiter = DailyRateLimiter(per_ip_per_day=0, global_per_day=5)
+                worst = max(worst, self._hammer(limiter, threads=32))
+        finally:
+            sys.setswitchinterval(original)
+
+        assert worst == 5, f"{worst} callers passed a global cap of 5"
+
+    def test_no_increments_are_lost(self):
+        """The counters must total exactly what was allowed, not approximately."""
+        limiter = DailyRateLimiter(per_ip_per_day=10_000, global_per_day=10_000)
+        allowed = self._hammer(limiter, threads=32)
+
+        assert allowed == 32
+        assert limiter._global == 32
+        assert limiter._per_ip["203.0.113.1"] == 32

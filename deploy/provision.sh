@@ -53,11 +53,35 @@ log "Opening 80 and 443 in the host firewall"
 # is INDEPENDENT of the VCN security list. Opening the security list alone
 # leaves Caddy unreachable and the symptom is an indistinguishable timeout --
 # this is the single most common way an OCI deploy looks broken.
+
+# Install the persistence package FIRST rather than assuming it is present.
+# The rules below survive a reboot only if something saves them, and the
+# fallback path (writing /etc/iptables/rules.v4 by hand) needs both the
+# directory and the package's boot-time restore hook to exist. Preseeded
+# because iptables-persistent otherwise opens an interactive dialog and hangs
+# an unattended provision run.
+if ! dpkg -s iptables-persistent >/dev/null 2>&1; then
+	echo iptables-persistent iptables-persistent/autosave_v4 boolean false \
+		| sudo debconf-set-selections
+	echo iptables-persistent iptables-persistent/autosave_v6 boolean false \
+		| sudo debconf-set-selections
+	sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iptables-persistent
+fi
+sudo install -d -m 755 /etc/iptables
+
 sudo iptables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null \
 	|| sudo iptables -I INPUT 6 -p tcp --dport 80 -j ACCEPT
 sudo iptables -C INPUT -p tcp --dport 443 -j ACCEPT 2>/dev/null \
 	|| sudo iptables -I INPUT 6 -p tcp --dport 443 -j ACCEPT
-sudo netfilter-persistent save 2>/dev/null || sudo iptables-save | sudo tee /etc/iptables/rules.v4 >/dev/null
+
+# Persist. netfilter-persistent ships with the package installed above, so the
+# fallback should be unreachable; it stays as a belt-and-braces path for an
+# image that provides the directory but not the command.
+if command -v netfilter-persistent >/dev/null 2>&1; then
+	sudo netfilter-persistent save
+else
+	sudo iptables-save | sudo tee /etc/iptables/rules.v4 >/dev/null
+fi
 
 log "Cloning the repo to ${APP_DIR}"
 if [ -d "${APP_DIR}/.git" ]; then

@@ -12,7 +12,7 @@ This replaces GSD's `.planning/STATE.md` — it is the only cross-session state 
 | 04 Pipeline backend | ✅ done (**PR #2**, `6afa5d8`) — task 9 stays `[~]`: p50 is the one target not met | 570 tests green. Live smoke: **all 4 checks pass on every run; 2 of 3 targets met** (ttfb 0.24-0.31s ✅, max 3 LLM calls ✅, **p50 6.10-6.45s ❌ vs the 6s target**). The miss is provider drift, proved by re-running the pre-fix commit today: same code, 4.05-4.99s yesterday, 5.60-8.45s today. Three cross-AI review passes, 17 findings, 15 fixed + 2 rejected on evidence | 2026-08-06 |
 | 05 Evals | ✅ done (**PR #3**, `6e609f8`) — task 2 stays `[~]`: the walking-budget gates are the one target not met | 3 layers, **622 tests green** on `main` after the merge. Every gate passes except the two walking-budget checks in layer 2 (**0.769 vs 0.900**), the direct consequence of a product call to report rather than enforce the budget. The evals found **six** phase-04 defects, all confirmed live; the cross-AI review then found **seven** more, four of them in the eval harness itself | 2026-08-06 |
 | 06 Frontend | ✅ done (**PR #4**) — all 7 tasks `[x]` | Vite 8 + React 19 + TS + Tailwind v4. **123 frontend tests + 639 backend tests green** (88 at first ship, +35 from the post-ship hardening pass in the same PR), eslint/tsc/build clean, all 17 e2e eval gates pass, smoke 4/4 with all three targets met. Verified live against the real corpus, including the hard path: 9 caveats, a dropped stop, `narrative_replaced` firing. Map verified live too, on a new browser key: numbered plates, a real Directions walking route, and the no-key printed plate. Cross-AI review: 3 findings, all real, all fixed | 2026-08-06 |
-| 07 Deploy + CI + Terraform | ⏸ **partially delivered (PR #5)** — blocked on 00 (A1 capacity). **Nothing is deployed.** | Done and verified `[x]`: 1 Dockerfile, 3 Caddyfile, 4 frontend build, 7 rate limit, 10 Terraform written. `[~]` on the box: 2 compose, 5 deploy.sh, 6 CI, 8 deployed smoke, 11 terraform import, 12 provision.sh. Task 9 untouched. **666 backend tests (+27) + 123 frontend green**, smoke 4/4 all three targets met (p50 4.88s), 17/17 e2e gates pass, shellcheck + `terraform validate` clean. Verified on a laptop against the real corpus: image builds **aarch64** non-root, `/health` 200 **through Caddy**, SSE **first frame 0.265s / 48 frames over 5.91s** (not buffered), limiter refuses on every path incl. a forged `X-Forwarded-For`. Cross-AI review: see decisions log | 2026-08-06 |
+| 07 Deploy + CI + Terraform | ⏸ **partially delivered (PR #5)** — blocked on 00 (A1 capacity). **Nothing is deployed.** | Done and verified `[x]`: 1 Dockerfile, 3 Caddyfile, 4 frontend build, 7 rate limit, 10 Terraform written. `[~]` on the box: 2 compose, 5 deploy.sh, 6 CI, 8 deployed smoke, 11 terraform import, 12 provision.sh. Task 9 untouched. **678 backend tests (+39) + 123 frontend green**, smoke 4/4 all three targets met (p50 4.88s), 17/17 e2e gates pass, shellcheck + `terraform validate` clean. Verified on a laptop against the real corpus: image builds **aarch64** non-root, `/health` 200 **through Caddy**, SSE **first frame 0.265s / 48 frames over 5.91s** (not buffered), limiter refuses on every path incl. a forged `X-Forwarded-For`. Cross-AI review: see decisions log | 2026-08-06 |
 
 Statuses: `☐ not started` · `▶ in progress` · `✅ done (PR #N / commit)` · `⏸ blocked: <why>`
 
@@ -135,6 +135,45 @@ uvicorn + curl /health     {"status":"ok","db":"ok"}   HTTP 200
 
 Record any deviation from the plan files here (what changed, why), so later sessions
 don't re-litigate. Keep it to one line per decision.
+
+- 2026-08-06 (phase 07): **Cross-AI review (codex, bugs-only, against the phase-07 diff):
+  four findings, ALL FOUR real, all fixed, none rejected.** Every one was reproduced before
+  anything was edited, and the two serious ones were **both in the rate limiter** — the new
+  code written with the most confidence, which is the phase-05 lesson repeating exactly.
+  **(a) A malformed body consumed the budget without spending a cent.** The limiter was a
+  `Depends`, and FastAPI resolves dependencies BEFORE it validates the request body: 300
+  posts of `{}` each returned 422 and each burned one of the day's 300 itineraries, closing
+  the door on every real visitor until midnight UTC. Reproduced (`{}` → 422, global counter
+  0 → 2 over two requests). The check now runs as the first statement of each handler,
+  where `ChatRequest` has already parsed, so the counters only move for a request actually
+  about to spend money. A raw-request flood is a different problem with a different answer
+  (the reverse proxy) and this cap was never the control for it.
+  **(b) My "no lock needed" comment was wrong twice over, and the caps could be exceeded.**
+  It argued that uvicorn's single event loop plus no `await` inside `check()` made the
+  read-modify-write atomic. But FastAPI runs a *synchronous* dependency in an **AnyIO worker
+  thread** — verified by instrumenting `check()` and printing the thread name — so the
+  enforcement path was never on the event loop at all. And the argument was about the
+  *caller* rather than about the class, which is precisely the kind of invariant a future
+  caller breaks silently. Reproduced: 64 threads against a cap of 5 let **9** through. Now
+  under one lock covering the whole check-then-act. Worth keeping: at the default switch
+  interval the race did **not** reproduce — a natural-workload test passed straight over it,
+  and it only appeared at `sys.setswitchinterval(1e-6)`. The regression test sets that
+  interval deliberately, and was confirmed to go red without the lock.
+  **(c) `openssl rand -base64 32` for `POSTGRES_PASSWORD` produces an invalid URL about
+  half the time.** Found independently while the review was still running and fixed before
+  it reported, but codex's evidence is the better one: psycopg2 parses
+  `postgresql://cc:abc/def@db:5432/city_concierge` as
+  `{'dbname': 'def@db:5432/city_concierge', 'host': 'cc', 'port': 'abc'}` — it **silently
+  misparses** rather than erroring, so the failure points at the host, not the password.
+  Now `-hex`, which is URL-safe by construction.
+  **(d) `provision.sh` could abort while persisting firewall rules.** The fallback wrote
+  `/etc/iptables/rules.v4` without the package or the directory necessarily existing; under
+  `set -euo pipefail` that aborts provisioning *after* opening the runtime rules but before
+  cloning the app — leaving a half-provisioned box whose firewall reverts on reboot. Now
+  installs `iptables-persistent` first (debconf-preseeded, or it opens an interactive dialog
+  and hangs an unattended run) and creates the directory.
+  Codex found **no** defect in the Caddy matcher, the SSE proxy settings, the Docker secret
+  exclusion, the absent Postgres port, or `deploy.sh`'s health loop, and said so explicitly.
 
 - 2026-08-06 (phase 07): **Three product calls, all the user's, made before any code was
   written.** (a) **The spend cap counts BOTH per-IP and globally.** Per-IP alone is

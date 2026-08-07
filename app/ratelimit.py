@@ -20,10 +20,20 @@ and the smoke script both spawn a real uvicorn and fire 30+ requests at it from
 and look like a pipeline regression. The exposure exists on the deployed box,
 so that is where the numbers are set -- see `deploy/stack.env.example`.
 
-No lock. Uvicorn runs one event loop, `check()` is synchronous with no `await`
-inside it, and the whole read-modify-write therefore cannot interleave with
-another request. A multi-worker deploy would need a shared store instead; the
-box deliberately runs one process.
+`check()` holds a lock. An earlier version argued it did not need one -- "uvicorn
+runs a single event loop, and there is no `await` between the read and the
+write, so nothing can interleave" -- and that was **wrong twice over**. FastAPI
+runs a *synchronous* dependency in an AnyIO worker thread, so the enforcement
+path was never on the event loop at all; and even on it, the argument only holds
+for callers that happen to be coroutines, which is a property of every future
+caller rather than of this class. Reproduced before fixing: 64 threads against a
+cap of 5 let **9** through, because two threads both read a count below the cap,
+both pass, and both proceed to the paid pipeline. The lock is uncontended in
+normal operation and costs nanoseconds.
+
+A multi-worker deploy would still need a shared store -- a lock is process-local.
+The box deliberately runs one worker, which `Dockerfile` states and this depends
+on.
 
 State is in-process and resets when the process does, so a deploy hands back
 the day's global allowance. That is accepted: deploys are rare and manual here,
@@ -36,6 +46,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
+from threading import Lock
 
 from app.config import get_settings
 
@@ -78,6 +89,7 @@ class DailyRateLimiter:
         self._day: date | None = None
         self._per_ip: dict[str, int] = {}
         self._global = 0
+        self._lock = Lock()
 
     @property
     def enabled(self) -> bool:
@@ -100,34 +112,39 @@ class DailyRateLimiter:
 
         Returns `None` when the request may proceed, having counted it. Returns
         a refusal without counting anything when it may not.
+
+        The whole check-then-act sequence is under one lock. Splitting it --
+        reading the counters, deciding, then incrementing -- is what let two
+        callers both see room and both proceed.
         """
         if not self.enabled:
             return None
 
-        self._roll(now)
-        retry_after = _seconds_until_next_utc_midnight(now)
+        with self._lock:
+            self._roll(now)
+            retry_after = _seconds_until_next_utc_midnight(now)
 
-        if self.per_ip_per_day > 0 and self._per_ip.get(client_ip, 0) >= self.per_ip_per_day:
-            return RateLimitRefusal(
-                detail=(
-                    f"You have used today's {self.per_ip_per_day} itineraries from this "
-                    "address. The allowance resets at midnight UTC."
-                ),
-                retry_after_seconds=retry_after,
-            )
+            if self.per_ip_per_day > 0 and self._per_ip.get(client_ip, 0) >= self.per_ip_per_day:
+                return RateLimitRefusal(
+                    detail=(
+                        f"You have used today's {self.per_ip_per_day} itineraries from this "
+                        "address. The allowance resets at midnight UTC."
+                    ),
+                    retry_after_seconds=retry_after,
+                )
 
-        if self.global_per_day > 0 and self._global >= self.global_per_day:
-            return RateLimitRefusal(
-                detail=(
-                    f"City Concierge has reached its daily budget of {self.global_per_day} "
-                    "itineraries. It resets at midnight UTC."
-                ),
-                retry_after_seconds=retry_after,
-            )
+            if self.global_per_day > 0 and self._global >= self.global_per_day:
+                return RateLimitRefusal(
+                    detail=(
+                        f"City Concierge has reached its daily budget of {self.global_per_day} "
+                        "itineraries. It resets at midnight UTC."
+                    ),
+                    retry_after_seconds=retry_after,
+                )
 
-        self._per_ip[client_ip] = self._per_ip.get(client_ip, 0) + 1
-        self._global += 1
-        return None
+            self._per_ip[client_ip] = self._per_ip.get(client_ip, 0) + 1
+            self._global += 1
+            return None
 
 
 def client_address(

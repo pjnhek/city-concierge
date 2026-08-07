@@ -19,7 +19,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -69,7 +69,7 @@ def health() -> JSONResponse:
     return JSONResponse(content={"status": "ok", "db": "ok"})
 
 
-def enforce_chat_rate_limit(request: Request) -> None:
+def enforce_chat_rate_limit(http_request: Request) -> None:
     """Refuse a turn that is over the daily cap, in the shape the client expects.
 
     `HTTPException` is the mechanism on purpose: FastAPI renders it as
@@ -80,14 +80,25 @@ def enforce_chat_rate_limit(request: Request) -> None:
     generic fault register and waste the countdown state the client already
     implements.
 
-    Applied to `/chat` **and** `/chat/sync`: they run the same pipeline and
+    **Called from the handler body, not as a `Depends`.** As a dependency this
+    ran BEFORE Pydantic validated `ChatRequest`, so a request that could never
+    reach the pipeline still consumed the budget: 300 posts of `{}` each
+    returned 422 and each spent one of the day's 300 itineraries, closing the
+    door on every real visitor until midnight UTC for the price of a malformed
+    body. Counting here means the counters only ever move for a request that
+    is actually about to spend money.
+
+    (A raw-request flood is a different problem with a different answer -- the
+    reverse proxy -- and this cap has never been the control for it.)
+
+    Called from `/chat` **and** `/chat/sync`: they run the same pipeline and
     spend the same money, so capping only the one the browser uses would leave
     the cheaper door to the same key wide open.
     """
     refusal = get_rate_limiter().check(
         client_address(
-            request.client.host if request.client else None,
-            request.headers.get("x-forwarded-for"),
+            http_request.client.host if http_request.client else None,
+            http_request.headers.get("x-forwarded-for"),
             trust_proxy=get_settings().trust_proxy_headers,
         ),
         datetime.now(timezone.utc),
@@ -165,8 +176,8 @@ def _done_payload(result: PipelineResult) -> dict:
     }
 
 
-@app.post("/chat", dependencies=[Depends(enforce_chat_rate_limit)])
-async def chat(request: ChatRequest) -> StreamingResponse:
+@app.post("/chat")
+async def chat(request: ChatRequest, http_request: Request) -> StreamingResponse:
     """Stream the pipeline as it runs.
 
     Errors become a terminal `error` event rather than an HTTP status, because
@@ -174,6 +185,12 @@ async def chat(request: ChatRequest) -> StreamingResponse:
     the status line is long gone. A client that has seen `phase` frames must
     be told what went wrong in-band.
     """
+    # First statement, and after validation by construction: `request` is
+    # already a parsed ChatRequest by the time this line runs. The 429 is still
+    # a real status here because nothing has been written to the wire yet --
+    # unlike the in-band `error` event above, which exists precisely because
+    # once the stream starts the status line is gone.
+    enforce_chat_rate_limit(http_request)
 
     async def event_stream() -> AsyncIterator[str]:
         queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -238,14 +255,16 @@ async def chat(request: ChatRequest) -> StreamingResponse:
     )
 
 
-@app.post("/chat/sync", dependencies=[Depends(enforce_chat_rate_limit)])
-async def chat_sync(request: ChatRequest) -> JSONResponse:
+@app.post("/chat/sync")
+async def chat_sync(request: ChatRequest, http_request: Request) -> JSONResponse:
     """The same pipeline, one JSON response. For tests and the eval harness.
 
     Deliberately the same `run_pipeline` call rather than a parallel
     implementation: v1's eval harness re-implemented the production message
     threading and diverged from it twice.
     """
+    enforce_chat_rate_limit(http_request)
+
     try:
         result = await run_pipeline(
             request.message, request.conversation_state, datetime.now(timezone.utc)
