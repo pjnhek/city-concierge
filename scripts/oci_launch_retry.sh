@@ -53,6 +53,60 @@ notify() {  # notify <title> <message> <sound>
     >/dev/null 2>&1 || true
 }
 
+# Single-instance lock.
+#
+# Two copies of this loop is not untidiness, it is money. The idempotence check
+# below runs ONCE, before the retry loop, and never again -- so two processes
+# started minutes apart both see no instance, both enter the loop, and both can
+# win when capacity finally appears. That is 2 x 2 OCPU = 4 OCPU, which on this
+# Pay As You Go tenancy BILLS (~$25-30/month) rather than being refused. It
+# nearly happened on 2026-08-07: two loops ran for three minutes before being
+# caught, and only the ongoing capacity shortage prevented a double launch.
+#
+# `mkdir` rather than `flock`: flock is util-linux and is absent on macOS, which
+# is where this actually runs. mkdir is atomic on every POSIX filesystem.
+LOCK_DIR="${TMPDIR:-/tmp}/oci_launch_retry.lock"
+
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+  holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+  if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+    log "another retry loop is already running (pid $holder) -- refusing to start a second"
+    log "  watch it with: tail -f /tmp/a1-launch.log"
+    exit 0
+  fi
+  # The holder is gone without releasing: kill -9, a crash, or a reboot. The
+  # EXIT trap below covers every ordinary ending, so reaching here is rare.
+  log "clearing a stale lock left by pid ${holder:-unknown}"
+  rm -rf "$LOCK_DIR"
+  mkdir "$LOCK_DIR" 2>/dev/null || { log "cannot acquire $LOCK_DIR -- giving up"; exit 1; }
+fi
+
+printf '%s\n' "$$" > "$LOCK_DIR/pid"
+# Closes the one remaining hole: two processes can both clear the same stale
+# lock and both mkdir, because the second's rm -rf removes the first's fresh
+# directory. Re-reading after a pause settles who actually owns it. Costs 0.3s
+# once, against a loop that runs for hours.
+sleep 0.3
+if [ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" != "$$" ]; then
+  log "lost a lock race to another loop -- exiting"
+  exit 0
+fi
+
+# Release on every ordinary ending, including the `pkill -f oci_launch_retry`
+# that is the normal way to stop this.
+#
+# The signal traps MUST exit. A `trap '<cleanup>' TERM` with no exit swallows
+# the signal: bash runs the handler and then carries straight on with the loop,
+# so the script becomes unkillable by pkill and only `kill -9` stops it --
+# which then skips the cleanup entirely and leaves a stale lock. Adding the
+# trap without the exit made this script survive ten minutes of SIGTERM during
+# development, which is how it was caught. EXIT is separate because it must not
+# recurse.
+release_lock() { rm -rf "$LOCK_DIR"; }
+trap release_lock EXIT
+trap 'release_lock; exit 130' INT
+trap 'release_lock; exit 143' TERM
+
 # Idempotence: never launch a second box.
 #
 # Must fail CLOSED. An earlier version tested "output is non-empty", which a CLI
@@ -132,5 +186,9 @@ while true; do
   fi
 
   log "attempt $attempt (${OCPUS}/${MEM}): $reason — retrying in ${INTERVAL}s"
-  sleep "$INTERVAL"
+  # Backgrounded + `wait` so a signal lands immediately. Bash defers a trap
+  # until the current foreground command finishes, so a plain `sleep 120` makes
+  # pkill take up to two minutes to be noticed; `wait` is interruptible.
+  sleep "$INTERVAL" &
+  wait $!
 done
