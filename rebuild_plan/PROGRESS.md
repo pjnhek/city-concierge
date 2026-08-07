@@ -69,7 +69,7 @@ hardware. See `rebuild_plan/07-deploy.md` for the per-task detail.
 |---|---|---|
 | Compose stack on the box (task 2) | written, run on a laptop only | the instance |
 | `deploy/deploy.sh` end to end (task 5) | written, shellcheck-clean, never run | the instance |
-| CI workflow first run (task 6) | lands with PR #5; its first run **is** that PR | nothing — it runs on merge |
+| CI workflow first run (task 6) | ✅ **ran on PR #5, 4/4 jobs pass** (backend, frontend, image, scripts) | done |
 | CI deploy job (task 6) | gated off by repo variable `DEPLOY_ENABLED` | the instance + 3 secrets |
 | Retrieval evals in CI (task 6) | deliberately not wired | a reachable Postgres + a CI `OPENAI_API_KEY` |
 | Deployed smoke from a phone (task 8) | not done | the instance |

@@ -175,9 +175,10 @@ Verify TLS issued: `curl -sI https://your-domain.com | head -1`.
   Optionally on push to `main`: SSH to the box and run `deploy.sh` using a deploy key stored
   as a repo secret. Keep the deploy job separate and non-blocking.
 
-  Written, and `[~]` for two honest reasons. **The workflow has never run** — it lands
-  with this PR, so its first execution is that PR's checks. And **the retrieval evals are
-  not wired in**: they need a reachable Postgres (blocked) and a real `OPENAI_API_KEY` in
+  **The four PR jobs have now run for real on PR #5 and all four passed**
+  (`backend` 25s, `frontend` 34s, `image` 21s, `scripts` 5s; `deploy` correctly skipped
+  on its repo-variable gate). Still `[~]`, because two paths remain unexercised: the
+  `deploy` job has never run, and **the retrieval evals are not wired in**: they need a reachable Postgres (blocked) and a real `OPENAI_API_KEY` in
   CI. Pointing them at a mock would make the gate worth nothing, so the workflow carries
   a comment saying what to add and when, rather than a green job that proves nothing.
 
