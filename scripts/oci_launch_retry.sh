@@ -12,20 +12,32 @@
 #   nohup ./scripts/oci_launch_retry.sh --allow-fallback > /tmp/a1-launch.log 2>&1 &
 #   tail -f /tmp/a1-launch.log
 #
-# Auth: uses the DEFAULT (browser session token) profile and calls `oci session
-# refresh` every ~20 min to extend it. A session created by `oci session
-# authenticate` can typically be refreshed for up to 24h, after which you must
-# re-run `oci session authenticate --region us-sanjose-1 --profile-name DEFAULT`.
+# Auth: the [APIKEY] profile, which DOES NOT EXPIRE. That is the whole point --
+# this loop runs for days and the thing it is waiting for arrives without
+# warning, so every hour it spends unauthenticated is an hour of not asking.
 #
-# Known unresolved: the [APIKEY] profile in ~/.oci/config authenticates GET
-# requests fine but returns 401 NotAuthenticated on the instance-launch POST,
-# so API-key auth is NOT usable here despite being the obvious choice for an
-# unattended loop. Not diagnosed. If you fix it, flip the two exports below.
+# This used to default to the DEFAULT browser-session-token profile, because an
+# earlier note recorded API keys as unusable: "authenticates GET requests fine
+# but returns 401 NotAuthenticated on the instance-launch POST". **That was
+# wrong, and it cost days.** Re-tested 2026-08-10: the launch POST under
+# [APIKEY] returns `InternalError / Out of host capacity` -- the same answer the
+# session token gets, which is proof the request authenticated and authorized
+# fine. The original 401 was almost certainly the key's propagation delay, which
+# PROGRESS.md documents as ~1 minute and which nobody re-tested afterwards.
+#
+# The session-token path was also worse than advertised. Its header claimed
+# refreshes work "for up to 24h"; measured, it died after **8 hours** (10:41 ->
+# 18:40 on 2026-08-07, refreshing every 20 min the whole time), and the run
+# before it died the same day too. That meant re-authenticating roughly three
+# times a day, and in practice meant 2.5 days of the loop not running at all.
+#
+# To go back to the session token for one run:
+#   OCI_CLI_PROFILE=DEFAULT OCI_CLI_AUTH=security_token ./scripts/oci_launch_retry.sh
 
 set -uo pipefail
 
-export OCI_CLI_PROFILE=${OCI_CLI_PROFILE:-DEFAULT}
-export OCI_CLI_AUTH=${OCI_CLI_AUTH:-security_token}
+export OCI_CLI_PROFILE=${OCI_CLI_PROFILE:-APIKEY}
+export OCI_CLI_AUTH=${OCI_CLI_AUTH:-api_key}
 export SUPPRESS_LABEL_WARNING=True
 
 COMPARTMENT="ocid1.compartment.oc1..aaaaaaaaqlal5iati3yzpmmoxritqchxzzjbzlng6ct33reysox4xfvt366q"
@@ -178,8 +190,17 @@ while true; do
   elif printf '%s' "$out" | grep -q 'QuotaExceeded'; then
     reason="quota exceeded (check the quota policy)"
   elif printf '%s' "$out" | grep -qi 'expired\|NotAuthenticated'; then
-    log "attempt $attempt: AUTH FAILED — re-run 'oci session authenticate --region us-sanjose-1 --profile-name DEFAULT' then restart this script"
-    notify "A1 retry STOPPED" "OCI session expired — re-authenticate and restart the loop" "Basso"
+    # Under the default [APIKEY] profile this should never fire: API keys do not
+    # expire. If it does, the key was revoked or removed from the user, and the
+    # advice below is wrong -- check the OCI console's API Keys list first.
+    if [ "$OCI_CLI_AUTH" = "security_token" ]; then
+      log "attempt $attempt: AUTH FAILED — re-run 'oci session authenticate --region us-sanjose-1 --profile-name DEFAULT' then restart this script"
+      notify "A1 retry STOPPED" "OCI session expired — re-authenticate and restart the loop" "Basso"
+    else
+      log "attempt $attempt: AUTH FAILED under the API-key profile — the key was revoked or is no longer on the user. Check API Keys in the console; do NOT just restart."
+      printf '%s\n' "$out" | head -5
+      notify "A1 retry STOPPED" "API key rejected — check API Keys in the OCI console" "Basso"
+    fi
     exit 1
   else
     reason=$(printf '%s' "$out" | grep -oE '"message": "[^"]*"' | head -1)
