@@ -9,6 +9,7 @@
 <!-- DEMO: replace this comment with the recording. See docs/demo.md for how it was made.
      ![City Concierge planning an evening](docs/demo.gif)
 -->
+![City Concierge planning an evening, streaming, then refining it](docs/demo.gif)
 
 **Status:** the pipeline, evals and frontend are complete and green. The deployment is
 built and verified locally but **not live** — it is waiting on Oracle A1 capacity, which
