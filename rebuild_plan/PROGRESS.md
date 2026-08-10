@@ -40,9 +40,10 @@ Run `scripts/oci_launch_retry.sh` (add `--allow-fallback` to accept 1 OCPU / 6 G
 which is still ample for a ~350 MB database). The OCI session token expires after about an
 hour, so an unattended retry needs API-key auth instead.
 
-**API-key auth is now set up** (2026-08-05): profile `[APIKEY]` in `~/.oci/config`, key at
-`~/.oci/keys/city_concierge_api.pem`, fingerprint `d7:df:76:...`. It does not expire. The
-retry script defaults to it. Run detached so it outlives any terminal or Claude session:
+**API-key auth is now set up** (2026-08-05) **and is confirmed working for the launch POST**
+(2026-08-10): profile `[APIKEY]` in `~/.oci/config`, key at
+`~/.oci/keys/city_concierge_api.pem`, fingerprint `d7:df:76:...`, user `pjnhek@gmail.com`.
+It does not expire, and the retry script now defaults to it — **no browser login needed**. Run detached so it outlives any terminal or Claude session:
 
 ```bash
 nohup ./scripts/oci_launch_retry.sh --allow-fallback > /tmp/a1-launch.log 2>&1 &
@@ -51,14 +52,17 @@ tail -f /tmp/a1-launch.log
 
 Note: a freshly uploaded API key takes ~1 minute to propagate before it authenticates.
 
-**The retry loop is NOT running (checked 2026-08-06).** It died on 2026-08-05 at attempt 97
-with `AUTH FAILED` — the session token expired, exactly the ~24h lifetime the phase-00 note
-predicts. Every one of its 97 attempts returned "out of host capacity". Restart it with:
+**Restarting the loop no longer needs a browser login** (2026-08-10):
 
 ```bash
-oci session authenticate --region us-sanjose-1 --profile-name DEFAULT
 nohup ./scripts/oci_launch_retry.sh --allow-fallback > /tmp/a1-launch.log 2>&1 &
 ```
+
+Safe to run any time — a second copy refuses to start and says which pid holds the lock.
+
+Run history, all of it ending in "out of host capacity": 97 attempts (2026-08-05), 106
+attempts over 6h25m (2026-08-07). Both earlier runs died of session-token expiry, not of
+anything to do with capacity.
 
 ## Phase 07 deferred items — ALL blocked on the A1 box
 
@@ -135,6 +139,40 @@ uvicorn + curl /health     {"status":"ok","db":"ok"}   HTTP 200
 
 Record any deviation from the plan files here (what changed, why), so later sessions
 don't re-litigate. Keep it to one line per decision.
+
+- 2026-08-10 (phase 00/02 unblock): **"API-key auth does not work for the launch POST" was
+  WRONG, and believing it cost days of not retrying.** The phase-00 note recorded that the
+  `[APIKEY]` profile "authenticates GET requests fine but returns 401 NotAuthenticated on
+  the instance-launch POST", marked it undiagnosed, and pinned the retry script to the
+  browser session token. Re-tested today: the launch POST under `[APIKEY]` returns
+  `InternalError / "Out of host capacity"` — **the same answer the session token gets**,
+  which is proof the request authenticated *and* authorized. Three consecutive runs: two
+  capacity answers, one transient timeout, no 401. The original 401 was almost certainly
+  the key's propagation delay, which the note two lines above documents as ~1 minute; it
+  was tested too early and never re-tested.
+  **The session-token path was also worse than its own docstring claimed.** That said
+  refreshes work "for up to 24h"; measured, it died after **8 hours** (10:41 → 18:40 on
+  2026-08-07) while refreshing every 20 min throughout, and the 2026-08-05 run died the
+  same day too. So the real cost was re-authenticating ~3x/day, and in practice the loop
+  sat dead from Friday evening to Monday — **2.5 days of not asking for capacity at all,
+  while waiting on a lottery whose only strategy is to keep asking.**
+  Worth keeping: an "undiagnosed" note in a runbook is a live liability, not a neutral
+  record. This one was three commands away from being resolved and sat there for five days
+  because it read as settled. Re-test the things you wrote down as broken.
+
+- 2026-08-10 (phase 00): **`scripts/oci_launch_retry.sh` gained a single-instance lock**,
+  after two copies ran simultaneously for three minutes. The idempotence check runs ONCE
+  before the retry loop and never again, so two processes started minutes apart both see no
+  instance, both enter the loop, and both can win when capacity appears: 2 × 2 OCPU = 4
+  OCPU, which **bills** on this PAYG tenancy rather than being refused. `mkdir` rather than
+  `flock`, which is util-linux and absent on macOS where this actually runs.
+  **Two bugs were found by testing the fix rather than by reading it**, and the first made
+  things strictly worse than no lock: (a) a `trap '<cleanup>' TERM` with **no `exit`**
+  swallows the signal — bash runs the handler and carries straight on with the loop, so the
+  script became unkillable by `pkill` and survived ten minutes of SIGTERM; only `kill -9`
+  stopped it, which then skipped the cleanup and left a stale lock. (b) Bash defers a trap
+  until the current foreground command finishes, so a plain `sleep 120` meant `pkill` took
+  up to two minutes to register; backgrounded + `wait`, which is interruptible.
 
 - 2026-08-07 (phase 07): **Merged as PR #5 (`6cc2f0d`) by the agent at the user's explicit
   instruction**, the same deliberate one-off deviation from CLAUDE.md's "never auto-merge;
